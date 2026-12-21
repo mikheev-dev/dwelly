@@ -15,6 +15,9 @@ def stop(case: Case, action: Action) -> None:
     case.ready = False
     case.reason = action.reason
     last = case.history[-1]
+    if last.action == "staff_reply" and action.name == "wait_for":
+        case.reason = f"Acknowledgement sent ({last.id}). Waiting for staff follow-up."
+        return
     if action.name == "hand_over":
         case.pause(action.reason)
     elif action.name == "wait_for" and last.action in {
@@ -23,7 +26,6 @@ def stop(case: Case, action: Action) -> None:
         "request_approval",
         "authorize",
         "ask_owner",
-        "staff_reply",
     }:
         case.reason = f"Waiting for {last.email} ({last.id}) · {action.reason}"
     elif (

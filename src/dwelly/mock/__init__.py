@@ -23,7 +23,7 @@ def main() -> None:
             os.environ["MOCK_CONTROL_KEY"],
         ):
             raise ValueError("Distinct provider credentials required")
-        provider = (key, Budget(Path(".state/claude.sqlite")))
+        provider = (key, Budget(Path(".state/usage/claude.sqlite")))
     elif mode != "scripted":
         raise ValueError("Unknown mode")
     web.run_app(

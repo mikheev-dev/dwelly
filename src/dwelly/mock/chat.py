@@ -67,11 +67,7 @@ def choose(data: Record, looked: bool) -> str:
     history = data["history"]
     actions = [m["action"] for m in history if m["action"]]
     if history[-1]["action"]:
-        return (
-            "resolve"
-            if actions[-1] in ("notify", "refuse", "staff_reply")
-            else "wait_for"
-        )
+        return "resolve" if actions[-1] in ("notify", "refuse") else "wait_for"
     if data["topic"] == "reference":
         return "refuse"
     if data["topic"] == "pet":

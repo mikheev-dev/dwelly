@@ -43,6 +43,12 @@ class CaseAgent:
         }
 
     async def run(self, case: Case) -> Action:
+        if case.instruction:
+            return Action(
+                name="staff_reply",
+                source=case.history[0].id,
+                reason="Deliver the exact acknowledgement approved at this revision",
+            )
         messages = [
             {"role": "system", "content": PROMPT + f" Reply hours {HOURS}."},
             {"role": "user", "content": case.model_dump_json()},

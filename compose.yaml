@@ -32,3 +32,11 @@ services:
       - "127.0.0.1:8092:8092"
     volumes:
       - ./.state/agent:/data
+  rehearsal:
+    profiles: [test]
+    build: .
+    command: python -m tests.e2e.driver
+    environment:
+      IN_COMPOSE: "1"
+    volumes:
+      - ./tests:/app/tests:ro

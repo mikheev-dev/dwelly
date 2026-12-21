@@ -6,4 +6,7 @@ services:
       MOCK_CASE_MODEL: ${MOCK_CASE_MODEL:-claude-haiku-4-5-20251001}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?Anthropic credential required}
     volumes:
-      - ./.state:/app/.state
+      - ./.state/usage:/app/.state/usage
+  agent:
+    environment:
+      DWELLY_DB: /data/${DWELLY_RUN:-haiku}.sqlite
