@@ -29,3 +29,36 @@ def test_threads() -> None:
         asyncio.run(reader.sync())
     assert len(s.cases()) == 2 and len(s.get(1).history) == 2
     assert not s.mail(True)
+
+
+def test_match_without_storage() -> None:
+    from dwelly.models import Message
+    from dwelly.triage import Issue, match_issue
+    from tests.test_agent import sample
+
+    case = sample()
+    case.id = 4
+    case.property_id = "flat"
+    msg = Message.model_validate(Mailbox().append(Inbound.model_validate(MAIL)))
+    issue = Issue(
+        topic="lock", case_id=4, urgency="urgent", excerpt="broken", review=False
+    )
+    tenant = {"role": "tenant"}
+    valid = match_issue(issue, [case], tenant, {"id": "flat"}, msg)
+    assert valid.case is case and not valid.review and not valid.neighbours
+    for contact, prop in [(tenant, {"id": "wrong"}), ({}, {})]:
+        rejected = match_issue(issue, [case], contact, prop, msg)
+        assert not rejected.case and rejected.review and rejected.neighbours == [case]
+    contractor = {"role": "contractor"}
+    check = match_issue(issue, [case], contractor, {}, msg)
+    assert check.case is case and check.review
+    assert not issue.review and not case.hold
+    msg.sender.email = case.history[0].email
+    msg.thread_id = case.history[0].thread
+    assert not match_issue(issue, [case], contractor, {}, msg).review
+    issue.case_id = 0
+    assert match_issue(issue, [case], tenant, {}, msg).review
+    case.close("resolved")
+    assert not match_issue(issue, [case], tenant, {}, msg).review
+    issue.case_id = 999
+    assert match_issue(issue, [case], tenant, {}, msg).review

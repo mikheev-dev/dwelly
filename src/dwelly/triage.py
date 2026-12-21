@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import dataclass
 
 from .agent import Gateway
 from .models import Case, Entry, Message, Record, Strict, Urgency
@@ -123,60 +124,74 @@ def attach(c: Case, m: Message, issue: Issue, role: str) -> None:
         )
 
 
+@dataclass(frozen=True)
+class Match:
+    case: Case | None
+    review: bool
+    neighbours: list[Case]
+
+
+def match_issue(
+    issue: Issue, choices: list[Case], contact: Record, prop: Record, mail: Message
+) -> Match:
+    """Check proposed links without mutating the model output or case snapshots."""
+    match = (
+        next((c for c in choices if c.id == issue.case_id), None)
+        if issue.case_id
+        else None
+    )
+    if match and prop and match.property_id and match.property_id != prop["id"]:
+        match = None
+    if match and not contact and mail.sender.email != match.history[0].email:
+        match = None
+    if not match:
+        same = [c for c in choices if c.topic == issue.topic and c.status != "closed"]
+        return Match(None, issue.review or bool(issue.case_id) or bool(same), same)
+    new_contractor_thread = contact.get("role") == "contractor" and not any(
+        h.email == mail.sender.email and h.thread == mail.thread_id
+        for h in match.history
+    )
+    return Match(match, issue.review or new_contractor_thread, [])
+
+
+def new_case(topic: str, prop: Record) -> Case:
+    limit = prop.get("approval_limit", {})
+    return Case(
+        topic=topic,
+        property_id=prop.get("id", ""),
+        address=prop.get("address", ""),
+        limit=str(limit["amount"]) if limit.get("currency") == "GBP" else "",
+    )
+
+
 def apply(
     store: Store, m: Message, contact: Record, result: Routing, error: str = ""
 ) -> None:
+    props = contact.get("properties", [])
+    prop = props[0] if len(props) == 1 else {}
     with store.db:
         if not store.claim(m.id):
             return
-        choices = candidates(store.cases(), m, contact)
-        props = contact.get("properties", [])
-        prop = props[0] if len(props) == 1 else {}
         for issue in result.issues:
-            match = next((c for c in choices if c.id == issue.case_id), None)
-            same = [
-                c for c in choices if c.topic == issue.topic and c.status != "closed"
-            ]
-            if issue.case_id and (
-                not match
-                or (prop and match.property_id and match.property_id != prop["id"])
-            ):
-                match = None
-                issue.review = True
-            if not match and same:
-                issue.review = True
-            if match and not contact and m.sender.email != match.history[0].email:
-                match = None
-                issue.review = True
-            if (
-                match
-                and contact.get("role") == "contractor"
-                and not any(
-                    h.email == m.sender.email and h.thread == m.thread_id
-                    for h in match.history
-                )
-            ):
-                issue.review = True
-            if (issue.review and not match and same) or error:
-                for possible in choices if error else same:
-                    possible.pause(f"Check possible link to {m.id} before resuming")
-                    store.save(possible)
-            limit = prop.get("approval_limit", {})
-            c = match or Case(
-                topic=issue.topic,
-                property_id=prop.get("id", ""),
-                address=prop.get("address", ""),
-                limit=str(limit["amount"]) if limit.get("currency") == "GBP" else "",
-            )
+            choices = candidates(store.cases(), m, contact)
+            match = match_issue(issue, choices, contact, prop, m)
+            for possible in choices if error else match.neighbours:
+                possible.pause(f"Check possible link to {m.id} before resuming")
+                store.save(possible)
+            c = match.case or new_case(issue.topic, prop)
             if any(h.id == m.id for h in c.history):
                 continue
-            attach(c, m, issue, contact.get("role", "unknown"))
+            attach(
+                c,
+                m,
+                issue.model_copy(update={"review": match.review}),
+                contact.get("role", "unknown"),
+            )
             store.order_history(c)
             if error:
                 c.pause(error)
             store.save(c)
             store.event(c.id, "inbound", m.id)
-            choices = candidates(store.cases(), m, contact)
 
 
 async def route(store: Store, api: Gateway, m: Message) -> None:
