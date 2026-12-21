@@ -1,0 +1,15 @@
+services:
+  mock:
+    build: .
+    command: ["dwelly-mock"]
+    environment:
+      MOCK_HOST: 0.0.0.0
+      MOCK_PORT: "8090"
+      MOCK_API_KEY: mocked
+      MOCK_CONTROL_KEY: mock-control
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./src:/app/src
+      - ./.state:/app/.state
