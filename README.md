@@ -21,5 +21,7 @@ Send another injection with `in_reply_to` set to the observed outbound ID to con
 - [x] Case agent, typed tools, SQLite history, triage, priority dispatch, receipt recovery
 - [x] Repair, pet, privacy and approval rules
 - [x] HTTP client and staff cabinet
-- [ ] Agent startup, Docker Compose deployment
+- [x] Agent startup, Docker Compose deployment
 - [ ] Automated end-to-end stories and Claude rehearsal
+## Deployment
+Run `docker compose up -d --build` and open http://127.0.0.1:8092/ for the cabinet. Only the mock and the cabinet publish ports to localhost. Run `docker compose restart agent` for recovery.
