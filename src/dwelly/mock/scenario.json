@@ -1,0 +1,142 @@
+{
+  "agency": {
+    "email": "office@northgatelets.example",
+    "name": "Northgate Lettings"
+  },
+  "contacts": [
+    {
+      "email": "aisha.rahman@example.com",
+      "name": "Aisha Rahman",
+      "role": "tenant",
+      "phone": "07700 900155",
+      "properties": [
+        {
+          "id": "prop_31_orchard_2",
+          "address": "Flat 2, 31 Orchard Lane, Bristol BS6 5QA",
+          "approval_limit": {
+            "amount": 200,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "leo.marsh@example.com",
+      "name": "Leo Marsh",
+      "role": "tenant",
+      "phone": "07700 900163",
+      "properties": [
+        {
+          "id": "prop_8_quay_5",
+          "address": "Flat 5, 8 Quay Street, Bristol BS1 4DJ",
+          "approval_limit": {
+            "amount": 300,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "nadia.costa@example.com",
+      "name": "Nadia Costa",
+      "role": "tenant",
+      "phone": "07700 900171",
+      "properties": [
+        {
+          "id": "prop_22_brook_3",
+          "address": "Flat 3, 22 Brook Street, Bristol BS2 9LT",
+          "approval_limit": {
+            "amount": 250,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "peter@lindqvist.example",
+      "name": "Peter Lindqvist",
+      "role": "landlord",
+      "phone": "07700 900187",
+      "properties": [
+        {
+          "id": "prop_31_orchard_2",
+          "address": "Flat 2, 31 Orchard Lane, Bristol BS6 5QA",
+          "approval_limit": {
+            "amount": 200,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "ingrid.solberg@example.com",
+      "name": "Ingrid Solberg",
+      "role": "landlord",
+      "phone": "07700 900142",
+      "properties": [
+        {
+          "id": "prop_8_quay_5",
+          "address": "Flat 5, 8 Quay Street, Bristol BS1 4DJ",
+          "approval_limit": {
+            "amount": 300,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "marta.kowalczyk@example.com",
+      "name": "Marta Kowalczyk",
+      "role": "landlord",
+      "phone": "07700 900194",
+      "properties": [
+        {
+          "id": "prop_22_brook_3",
+          "address": "Flat 3, 22 Brook Street, Bristol BS2 9LT",
+          "approval_limit": {
+            "amount": 250,
+            "currency": "GBP"
+          }
+        }
+      ],
+      "trades": []
+    },
+    {
+      "email": "jobs@keyline.example",
+      "name": "Keyline Locksmiths",
+      "role": "contractor",
+      "phone": "020 7946 0158",
+      "properties": [],
+      "trades": [
+        "locks",
+        "doors"
+      ]
+    },
+    {
+      "email": "office@rowanelectrical.example",
+      "name": "Rowan Electrical",
+      "role": "contractor",
+      "phone": "020 7946 0163",
+      "properties": [],
+      "trades": [
+        "electrical"
+      ]
+    },
+    {
+      "email": "jobs@brooksideplumbing.example",
+      "name": "Brookside Plumbing",
+      "role": "contractor",
+      "phone": "020 7946 0171",
+      "properties": [],
+      "trades": [
+        "plumbing",
+        "leaks"
+      ]
+    }
+  ]
+}
