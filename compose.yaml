@@ -1,0 +1,12 @@
+services:
+  mock:
+    build: .
+    command: dwelly-mock
+    environment:
+      MOCK_API_KEY: local-mail
+      MOCK_CONTROL_KEY: local-control
+      MOCK_WEBHOOK_URL: http://agent:8091/webhooks/mail
+      MOCK_SCENARIO: ${MOCK_SCENARIO:-default}
+      LISTEN_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:8090:8090"
