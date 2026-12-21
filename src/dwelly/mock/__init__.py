@@ -21,6 +21,7 @@ async def build_app(settings: MockSettings) -> web.Application:
 
 def main() -> None:
     settings = MockSettings.load()
+    settings.upstream_key()  # refuse to start without ANTHROPIC_API_KEY
     log_path = setup_logging("mock", settings.state_dir, settings.log_level)
     logger.info(
         "mock mailbox on http://%s:%d, simulated time x%g, log %s",

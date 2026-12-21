@@ -7,12 +7,14 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from dwelly.config import MockSettings
 from dwelly.log import log_context
 from dwelly.mock.mailbox import MailboxError, MockMailbox, SimClock
+from dwelly.mock.model_proxy import ModelProxy
 from dwelly.wire import (
     Address,
     ContactList,
@@ -95,9 +97,14 @@ class MockServer:
     """Request handlers and middleware over one mailbox."""
 
     def __init__(
-        self, settings: MockSettings, mailbox: MockMailbox, clock: SimClock
+        self,
+        settings: MockSettings,
+        mailbox: MockMailbox,
+        clock: SimClock,
+        session: aiohttp.ClientSession | None = None,
     ) -> None:
         self.settings = settings
+        self.proxy = ModelProxy(settings, session)
         self.mailbox = mailbox
         self.clock = clock
 
@@ -112,8 +119,10 @@ class MockServer:
                 web.post("/_mock/inbound", self.inbound),
                 web.post("/_mock/advance", self.advance),
                 web.get("/_mock/clock", self.read_clock),
+                *self.proxy.routes(),
             ]
         )
+        app.cleanup_ctx.append(self.proxy.lifespan)
         return app
 
     @web.middleware
@@ -208,6 +217,10 @@ class MockServer:
 
 
 def create_app(
-    settings: MockSettings, mailbox: MockMailbox, clock: SimClock
+    settings: MockSettings,
+    mailbox: MockMailbox,
+    clock: SimClock,
+    session: aiohttp.ClientSession | None = None,
 ) -> web.Application:
-    return MockServer(settings, mailbox, clock).build()
+    """`session` is the HTTP session for the upstream LLM; by default the app owns one."""
+    return MockServer(settings, mailbox, clock, session).build()

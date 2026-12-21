@@ -51,7 +51,9 @@ def mailbox(monotonic: FakeMonotonic) -> MockMailbox:
 @pytest.fixture
 def mock_app(mailbox: MockMailbox) -> web.Application:
     """A fresh mock server app over `mailbox`; build a TestServer from it."""
-    settings = MockSettings(api_key=API_KEY, control_key=CONTROL_KEY)
+    settings = MockSettings(
+        api_key=API_KEY, control_key=CONTROL_KEY, ANTHROPIC_API_KEY="fake-upstream"
+    )
     return create_app(settings, mailbox, mailbox.clock)
 
 

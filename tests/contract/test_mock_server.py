@@ -378,7 +378,9 @@ def test_invalid_utf8_authorization_is_401(mock_app: web.Application) -> None:
 
 
 async def test_build_app_serves_the_scenario() -> None:
-    settings = MockSettings(api_key="build-key", control_key="build-control")
+    settings = MockSettings(
+        api_key="build-key", control_key="build-control", ANTHROPIC_API_KEY="fake"
+    )
     app = await build_app(settings)
     async with TestClient(TestServer(app)) as client:
         headers = {"Authorization": "Bearer build-key"}

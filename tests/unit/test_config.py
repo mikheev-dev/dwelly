@@ -16,6 +16,9 @@ ENV_NAMES = (
     "MOCK_CONTROL_KEY",
     "MOCK_TIME_FACTOR",
     "MOCK_START",
+    "MOCK_MAX_USD",
+    "MOCK_UPSTREAM_URL",
+    "ANTHROPIC_API_KEY",
 )
 
 
@@ -142,3 +145,39 @@ def test_start_unparseable_rejected(env: pytest.MonkeyPatch) -> None:
     with pytest.raises(ConfigError, match="MOCK_START") as info:
         MockSettings.load()
     assert "tomorrow" not in str(info.value)
+
+
+def test_mock_upstream_key_is_required_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY") as caught:
+        MockSettings.load().upstream_key()
+    assert "sk-" not in str(caught.value)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+        MockSettings.load().upstream_key()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
+    monkeypatch.setenv("MOCK_MAX_USD", "2.5")
+    settings = MockSettings.load()
+    assert settings.upstream_key() == "sk-ant-x"
+    assert settings.max_usd == 2.5
+    assert "sk-ant-x" not in repr(settings)
+
+
+def test_mock_max_usd_must_be_positive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOCK_MAX_USD", "0")
+    with pytest.raises(ConfigError, match="MOCK_MAX_USD"):
+        MockSettings.load()
+
+
+def test_mock_main_refuses_to_start_without_the_upstream_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from dwelly.mock import main
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("DWELLY_STATE_DIR", str(tmp_path))
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+        main()
+    assert not (tmp_path / "logs").exists()  # failed before logging was set up

@@ -105,3 +105,17 @@ class MockSettings(EnvSettings):
     ] = datetime(2026, 4, 13, 9, 0, tzinfo=UTC)
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
+    max_usd: Annotated[
+        float, Field(gt=0, allow_inf_nan=False, description="a positive number")
+    ] = 5.0
+    upstream_url: str = "https://api.anthropic.com/v1/chat/completions"
+    anthropic_api_key: Annotated[
+        SecretStr | None, Field(validation_alias="ANTHROPIC_API_KEY")
+    ] = None
+
+    def upstream_key(self) -> str:
+        """The key for Anthropic; the mock refuses to start without it."""
+        key = self.anthropic_api_key
+        if key is None or not key.get_secret_value():
+            raise ConfigError("missing environment variable ANTHROPIC_API_KEY")
+        return key.get_secret_value()
