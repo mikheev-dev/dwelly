@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "aiohttp>=3.14.5",
+    "openai>=3.74.1",
     "pydantic>=2,<3",
 ]
 
@@ -21,4 +22,16 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --import-mode=importlib -m 'not live and not smoke'"
+markers = [
+    "unit: fast isolated tests of pure logic",
+    "component: tests of one component with its collaborators faked",
+    "contract: tests that check behaviour against openapi.json",
+    "e2e: end-to-end tests against a locally started mock server",
+    "live: tests that need the real external service (excluded by default)",
+    "smoke: quick sanity checks of a running deployment (excluded by default)",
 ]
