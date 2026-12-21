@@ -1,4 +1,3 @@
-import json
 import secrets
 from html import escape
 
@@ -67,7 +66,7 @@ def cabinet(reader: Reader) -> web.Application:
             body += f"""<form method="post" action="/cases/{c.id}/decision">
             <input type=hidden name="token" value="{token}"><input type=hidden name="revision" value="{c.revision}"><input type=hidden name="hold" value="{c.hold}">
             """
-            if any(r["case_id"] == c.id for r in store.uncertain()):
+            if store.has_uncertain(c.id):
                 body += "<p>Verify the matching sent copy. If none matches, keep the hold.</p>"
                 for receipt in delivery.receipt_options(c.id):
                     body += f'<button name="receipt" value="{escape(receipt.id)}">Confirm {escape(receipt.id)} · {escape(receipt.date.isoformat())}</button><pre>{escape(receipt.text)}</pre>'
@@ -81,14 +80,11 @@ def cabinet(reader: Reader) -> web.Application:
         for m in reversed(c.history):
             body += f"<section><b>{escape(m.action or m.role)} · {escape(m.email)}</b><pre>{escape(m.text)}</pre><small>{m.date.isoformat()} · {escape(m.thread)} / {escape(m.id)}</small></section>"
         body += "<h2>Decision log</h2>"
-        for r in store.db.execute(
-            "SELECT kind,detail FROM events WHERE case_id=?", (c.id,)
-        ):
-            body += f"<p>{escape(r[0])} · {escape(r[1])}</p>"
+        for kind, detail in store.events(c.id):
+            body += f"<p>{escape(kind)} · {escape(detail)}</p>"
         body += "<h2>Case model calls</h2>"
-        for r in store.db.execute("SELECT id,body FROM usage WHERE case_id=?", (c.id,)):
-            info = json.loads(r[1])
-            body += f"<p>{escape(r[0])} · {escape(info['model'])} · {info['ms']} ms · {escape(', '.join(info.get('tools', [])) or info['status'])}</p>"
+        for info in store.usage(c.id):
+            body += f"<p>{escape(info['id'])} · {escape(info['model'])} · {info['ms']} ms · {escape(', '.join(info.get('tools', [])) or info['status'])}</p>"
         return page(f"#{c.id} {c.topic}", body)
 
     async def decide(request: web.Request) -> web.Response:
@@ -117,10 +113,7 @@ def cabinet(reader: Reader) -> web.Application:
         raise web.HTTPSeeOther(location=f"/cases/{cid}")
 
     async def usage(request: web.Request) -> web.Response:
-        rows = [
-            {"id": r[0], "case": r[1], **json.loads(r[2])}
-            for r in store.db.execute("SELECT * FROM usage")
-        ]
+        rows = store.usage()
         return web.json_response(
             {
                 "calls": rows,

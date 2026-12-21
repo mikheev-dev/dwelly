@@ -62,6 +62,15 @@ class Store:
                     self.set_meta("now", m.date.isoformat())
             self.set_meta("cursor", cursor)
 
+    def claim(self, message_id: str) -> bool:
+        """Consume pending mail in the caller's routing transaction."""
+        return (
+            self.db.execute(
+                "UPDATE messages SET pending=0 WHERE id=? AND pending=1", (message_id,)
+            ).rowcount
+            == 1
+        )
+
     def mail(self, pending: bool = False) -> list[Message]:
         return [
             Message.model_validate_json(r[0])
@@ -113,10 +122,49 @@ class Store:
                 (call, cid, json.dumps(details)),
             )
 
-    def uncertain(self) -> list[sqlite3.Row]:
-        return self.db.execute(
-            "SELECT * FROM attempts WHERE receipt IS NULL"
-        ).fetchall()
+    def events(self, cid: int) -> list[tuple[str, str]]:
+        rows = self.db.execute(
+            "SELECT kind,detail FROM events WHERE case_id=? ORDER BY rowid", (cid,)
+        )
+        return [(r["kind"], r["detail"]) for r in rows]
+
+    def usage(self, cid: int | None = None) -> list[Record]:
+        rows = self.db.execute(
+            "SELECT id,case_id,body FROM usage WHERE ? IS NULL OR case_id=? ORDER BY rowid",
+            (cid, cid),
+        )
+        return [
+            {**json.loads(r["body"]), "id": r["id"], "case": r["case_id"]} for r in rows
+        ]
+
+    def record_attempt(self, ref: str, cid: int, action: str, payload: Record) -> None:
+        self.db.execute(
+            "INSERT INTO attempts(id,case_id,action,payload) VALUES(?,?,?,?)",
+            (ref, cid, action, json.dumps(payload)),
+        )
+
+    def record_receipt(self, ref: str, mid: str) -> bool:
+        return (
+            self.db.execute(
+                "UPDATE attempts SET receipt=? WHERE id=? AND receipt IS NULL",
+                (mid, ref),
+            ).rowcount
+            == 1
+        )
+
+    def uncertain(self, cid: int | None = None) -> list[Record]:
+        rows = self.db.execute(
+            """SELECT id,case_id,action,payload FROM attempts
+            WHERE receipt IS NULL AND (? IS NULL OR case_id=?) ORDER BY rowid""",
+            (cid, cid),
+        )
+        return [{**row, "payload": json.loads(row["payload"])} for row in rows]
+
+    def has_uncertain(self, cid: int | None = None) -> bool:
+        return bool(self.uncertain(cid))
+
+    def uncertain_ids(self) -> set[int]:
+        return {r["case_id"] for r in self.uncertain()}
 
     def order_history(self, c: Case) -> None:
         positions = {
@@ -162,9 +210,7 @@ class Store:
                 ),
                 None,
             )
-            if not candidate or any(
-                r["case_id"] in (cid, target) for r in self.uncertain()
-            ):
+            if not candidate or self.uncertain_ids().intersection((cid, target)):
                 raise ValueError("Invalid link")
             candidate.history.append(c.history[0])
             self.order_history(candidate)
@@ -184,7 +230,7 @@ class Store:
     def decide(self, cid: int, rev: int, hold: str, instruction: str) -> None:
         with self.db:
             c = self.check_hold(cid, rev, hold)
-            if any(r["case_id"] == cid for r in self.uncertain()):
+            if self.has_uncertain(cid):
                 raise ValueError("Uncertain delivery")
             c.status = "open"
             c.hold = ""

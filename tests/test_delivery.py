@@ -1,5 +1,4 @@
 import asyncio
-import json
 from unittest.mock import AsyncMock
 
 from dwelly.delivery import Delivery
@@ -29,7 +28,7 @@ def test_recovery() -> None:
     assert store.get(1).hold
     box = Mailbox()
     box.append(Inbound.model_validate(MAIL))
-    payload = json.loads(store.uncertain()[0]["payload"])
+    payload = store.uncertain()[0]["payload"]
     m = box.append(Outbound.model_validate(payload))
     store.ingest([Message.model_validate(m)], "b")
     delivery.reconcile()
@@ -47,10 +46,7 @@ def test_staff_selects_only_exact_receipt() -> None:
     payload = {"to": ["a@example.com"], "text": "Update ref 98"}
     with store.db:
         store.save(c)
-        store.db.execute(
-            "INSERT INTO attempts VALUES('ref',1,'ask_access',?,NULL)",
-            (json.dumps(payload),),
-        )
+        store.record_attempt("ref", 1, "ask_access", payload)
     box = Mailbox()
     for _i in range(2):
         box.append(Outbound.model_validate(payload))

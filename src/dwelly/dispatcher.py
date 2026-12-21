@@ -94,7 +94,7 @@ class Dispatcher:
         self.changed.set()
 
     def schedule(self) -> None:
-        blocked = {r["case_id"] for r in self.store.uncertain()}
+        blocked = self.store.uncertain_ids()
         for c in self.store.cases():
             if len(self.running) >= 4:
                 return

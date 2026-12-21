@@ -72,7 +72,7 @@ async def serve() -> None:
                         delivery.reconcile()
                         worker = asyncio.create_task(dispatcher.run())
                         log.info("Ready to handle mail")
-                    elif not dispatcher.running and store.uncertain():
+                    elif not dispatcher.running and store.has_uncertain():
                         delivery.reconcile()
                     reader.changed.set()
                 except (ValueError, KeyError, RuntimeError, TypeError) as exc:

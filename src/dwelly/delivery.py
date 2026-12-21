@@ -1,4 +1,3 @@
-import json
 import secrets
 
 from .mailbox import Reader
@@ -24,10 +23,7 @@ class Delivery:
         ref = secrets.token_hex(6)
         payload["text"] += f"\n\nAgency ref {ref}"
         with self.store.db:
-            self.store.db.execute(
-                "INSERT INTO attempts VALUES(?,?,?,?,NULL)",
-                (ref, c.id, a.name, json.dumps(payload)),
-            )
+            self.store.record_attempt(ref, c.id, a.name, payload)
         try:
             receipt = await self.reader.api.send(payload)
             if not matches(receipt, payload):
@@ -45,10 +41,7 @@ class Delivery:
 
     def confirm(self, ref: str, cid: int, name: str, m: Message) -> None:
         with self.store.db:
-            if not self.store.db.execute(
-                "UPDATE attempts SET receipt=? WHERE id=? AND receipt IS NULL",
-                (m.id, ref),
-            ).rowcount:
+            if not self.store.record_receipt(ref, m.id):
                 return
             c = self.store.get(cid)
             recipient = m.to[0].email
@@ -83,23 +76,27 @@ class Delivery:
             self.store.save(c)
 
     def receipt_options(self, cid: int) -> list[Message]:
-        row = next((r for r in self.store.uncertain() if r["case_id"] == cid), None)
-        if not row:
-            return []
-        payload = json.loads(row["payload"])
+        return [
+            m
+            for r in self.store.uncertain(cid)
+            for m in self.matching_mail(r["payload"])
+        ]
+
+    def matching_mail(self, payload: Record) -> list[Message]:
         return [m for m in self.store.mail() if matches(m, payload)]
 
     def select_receipt(self, cid: int, rev: int, hold: str, mid: str) -> None:
         self.store.check_hold(cid, rev, hold)
-        row = next((r for r in self.store.uncertain() if r["case_id"] == cid), None)
-        receipt = next((m for m in self.receipt_options(cid) if m.id == mid), None)
-        if not row or not receipt:
-            raise ValueError("Unverified receipt")
-        self.confirm(row["id"], cid, row["action"], receipt)
+        for row in self.store.uncertain(cid):
+            for receipt in self.matching_mail(row["payload"]):
+                if receipt.id == mid:
+                    self.confirm(row["id"], cid, row["action"], receipt)
+                    return
+        raise ValueError("Unverified receipt")
 
     def reconcile(self) -> None:
         for row in self.store.uncertain():
-            found = self.receipt_options(row["case_id"])
+            found = self.matching_mail(row["payload"])
             if len(found) == 1:
                 self.confirm(row["id"], row["case_id"], row["action"], found[0])
             else:

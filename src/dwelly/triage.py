@@ -129,9 +129,7 @@ def apply(
     store: Store, m: Message, contact: Record, result: Routing, error: str = ""
 ) -> None:
     with store.db:
-        if not store.db.execute(
-            "UPDATE messages SET pending=0 WHERE id=? AND pending=1", (m.id,)
-        ).rowcount:
+        if not store.claim(m.id):
             return
         choices = candidates(store.cases(), m, contact)
         props = contact.get("properties", [])
@@ -186,8 +184,8 @@ def apply(
 async def route(store: Store, api: Gateway, m: Message) -> None:
     if AUTO.search(m.subject) or AUTO.search(m.text):
         with store.db:
-            store.db.execute("UPDATE messages SET pending=0 WHERE id=?", (m.id,))
-            store.event(0, "automatic reply", m.id)
+            if store.claim(m.id):
+                store.event(0, "automatic reply", m.id)
         return
     contact = {}
     try:
