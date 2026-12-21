@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -353,3 +354,21 @@ def test_non_ascii_authorization_is_401(
             assert error_code(await response.json()) == "unauthorized"
 
     run(mock_app, scenario)
+
+
+def test_invalid_utf8_authorization_is_401(mock_app: web.Application) -> None:
+    async def go() -> None:
+        async with TestServer(mock_app) as server:
+            reader, writer = await asyncio.open_connection(server.host, server.port)
+            writer.write(
+                b"GET /messages HTTP/1.1\r\nHost: x\r\n"
+                b"Authorization: Bearer \xff\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await reader.read()
+            writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 401")
+        assert json.loads(body)["error"]["code"] == "unauthorized"
+
+    asyncio.run(go())
