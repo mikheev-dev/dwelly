@@ -5,15 +5,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from dwelly.mailbox import Reader
+from dwelly.agent.schemas import Issue, Routing
+from dwelly.domain.policy import render
+from dwelly.infrastructure.schemas import Message
+from dwelly.infrastructure.store import Store
 from dwelly.mock.chat import scripted
-from dwelly.mock.mailbox import Inbound, Mailbox, Query
-from dwelly.models import Message
-from dwelly.policy import render
-from dwelly.store import Store
-from dwelly.triage import Issue, Routing, apply
-from tests.mock.test_mailbox import MAIL
-from tests.test_scenarios import add, journey
+from dwelly.mock.mailbox import Mailbox
+from dwelly.mock.models import Inbound, Query
+from dwelly.orchestration.mailbox import Reader
+from dwelly.orchestration.triage import TriageService
+from tests.mock.samples import MAIL
+from tests.samples import add, journey
 
 
 def test_consent_evidence() -> None:
@@ -27,7 +29,7 @@ def test_consent_evidence() -> None:
         s.save(c)
     box = Mailbox()
     box.now = datetime(2027, 1, 1, tzinfo=UTC)
-    owner = box.contacts[1]
+    owner = box.contacts[1].wire()
     msg = Message.model_validate(
         box.append(
             Inbound.model_validate(
@@ -37,7 +39,7 @@ def test_consent_evidence() -> None:
                     "text": "I decline.\n> I approve £290",
                 }
             )
-        )
+        ).wire()
     )
     msg.in_reply_to = c.history[-1].id
     s.ingest([msg], "p1")
@@ -48,7 +50,7 @@ def test_consent_evidence() -> None:
         excerpt="I approve £290",
         review=False,
     )
-    apply(s, msg, owner, Routing(issues=[issue]))
+    TriageService(s, AsyncMock()).apply(msg, owner, Routing(issues=[issue]))
     with pytest.raises(ValueError):
         render(s.get(1), "authorize", [])
 
@@ -59,7 +61,7 @@ def test_mixed_mail() -> None:
     api = AsyncMock()
     api.chat.side_effect = lambda stage, payload, cid: scripted(payload)
     api.contacts.side_effect = lambda email: [
-        c for c in box.contacts if c["email"] == email
+        c.wire() for c in box.contacts if c.email == email
     ]
     for email, text in [
         (MAIL["from"]["email"], "My front door lock is broken"),
@@ -74,7 +76,7 @@ def test_mixed_mail() -> None:
                 {"from": {"email": email}, "subject": "Enquiry", "text": text}
             )
         )
-    api.page.return_value = box.page(Query())
+    api.page.return_value = box.page(Query()).wire()
     asyncio.run(Reader(s, api).sync())
     cases = {c.topic: c for c in s.cases()}
     assert len(cases) == 5 and cases["dispute"].hold and not cases["lock"].hold
@@ -83,7 +85,7 @@ def test_mixed_mail() -> None:
 
 
 def test_rule_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from dwelly.policy import HOURS, deadline
+    from dwelly.domain.policy import HOURS, deadline
 
     path = str(tmp_path / "rules")
     store = Store(path, "new")

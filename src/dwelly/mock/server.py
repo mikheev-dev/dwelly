@@ -7,7 +7,8 @@ from aiohttp import web
 from .budget import Budget
 from .chat import Chat
 from .chat import failure as error
-from .mailbox import Advance, Inbound, Mailbox, Outbound, Query
+from .mailbox import Mailbox
+from .models import Advance, Inbound, Outbound, Query
 from .webhooks import Hooks
 
 log = logging.getLogger(__name__)
@@ -50,7 +51,9 @@ def application(
 
     @routes.get("/subscriptions")
     async def current(request: web.Request) -> web.Response:
-        return web.json_response({"subscription": hooks.subscription})
+        return web.json_response(
+            {"subscription": hooks.subscription.wire() if hooks.subscription else None}
+        )
 
     @routes.post("/_mock/release")
     async def release(request: web.Request) -> web.Response:
@@ -59,11 +62,13 @@ def application(
 
     @routes.get("/messages")
     async def messages(request: web.Request) -> web.Response:
-        return web.json_response(box.page(Query.model_validate(dict(request.query))))
+        return web.json_response(
+            box.page(Query.model_validate(dict(request.query))).wire()
+        )
 
     @routes.get("/messages/{id}")
     async def message(request: web.Request) -> web.Response:
-        return web.json_response(box.messages[request.match_info["id"]])
+        return web.json_response(box.messages[request.match_info["id"]].wire())
 
     @routes.post("/messages")
     @routes.post("/_mock/inbound")
@@ -71,14 +76,14 @@ def application(
         cls = Outbound if request.path == "/messages" else Inbound
         letter = cls.model_validate_json(await request.read())
         msg = box.append(letter)
-        log.info("Stored %s %s", msg["direction"], msg["id"])
+        log.info("Stored %s %s", msg.direction, msg.id)
         nonlocal dropped
         if isinstance(letter, Inbound):
             hooks.notify(msg, letter.delivery)
         elif not dropped and scenario == "lost-receipt" and request.transport:
             dropped = True
             request.transport.close()
-        return web.json_response(msg, status=201)
+        return web.json_response(msg.wire(), status=201)
 
     @routes.get("/contacts")
     async def contacts(request: web.Request) -> web.Response:
@@ -90,9 +95,9 @@ def application(
         return web.json_response(
             {
                 "contacts": [
-                    c
+                    c.wire()
                     for c in box.contacts
-                    if all(c[k].lower() == v for k, v in filters.items())
+                    if all(getattr(c, k).lower() == v for k, v in filters.items())
                 ]
             }
         )

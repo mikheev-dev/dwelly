@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from pathlib import Path
 
-from .mailbox import Record
+from .models import Record
 
 MODEL = "claude-haiku-4-5-20251001"
 SONNET = "claude-sonnet-4-6"

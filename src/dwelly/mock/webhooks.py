@@ -1,6 +1,5 @@
 import asyncio
 import hmac
-import json
 import logging
 import re
 import secrets
@@ -8,7 +7,8 @@ import time
 
 from aiohttp import web
 
-from .mailbox import Mailbox, Record
+from .mailbox import Mailbox
+from .models import Message, Subscribe, Subscription, WebhookPayload
 from .transport import callback
 
 log = logging.getLogger(__name__)
@@ -29,9 +29,9 @@ class Hooks:
             raise ValueError("Invalid local webhook")
         self.url = url
         self.box = box
-        self.subscription: Record | None = None
+        self.subscription: Subscription | None = None
         self.tasks: set[asyncio.Task[None]] = set()
-        self.held: dict[str, Record] = {}
+        self.held: dict[str, WebhookPayload] = {}
 
     async def close(self, app: web.Application) -> None:
         for t in self.tasks:
@@ -39,31 +39,33 @@ class Hooks:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.held.clear()
 
-    def event(self, data: Record) -> Record:
-        return {
-            "id": "evt_" + secrets.token_hex(8),
-            "created_at": self.box.now.isoformat(),
-            "type": "message.received" if data else "ping",
-            "data": data,
-        }
+    def event(self, message: Message | None = None) -> WebhookPayload:
+        return WebhookPayload(
+            id="evt_" + secrets.token_hex(8),
+            created_at=self.box.now,
+            type="message.received" if message else "ping",
+            data={"message_id": message.id, "thread_id": message.thread_id}
+            if message
+            else {},
+        )
 
     async def register(self, request: web.Request) -> web.Response:
-        data = await request.json()
-        if not isinstance(data, dict) or data.get("url") != self.url:
+        data = Subscribe.model_validate_json(await request.read())
+        if data.url != self.url:
             raise ValueError("callback")
         await self.close(request.app)
-        sub = {
-            "id": "sub_" + secrets.token_hex(8),
-            "url": self.url,
-            "secret": secrets.token_urlsafe(),
-            "created_at": self.box.now.isoformat(),
-        }
+        sub = Subscription(
+            id="sub_" + secrets.token_hex(8),
+            url=self.url,
+            secret=secrets.token_urlsafe(),
+            created_at=self.box.now,
+        )
         self.subscription = sub
-        status = await self.post(self.event({}), 1)
+        status = await self.post(self.event(), 1)
         ok = status is not None and 200 <= status < 300
         return web.json_response(
             {
-                "subscription": sub,
+                "subscription": sub.wire(),
                 "ping": {
                     "delivered": ok,
                     "http_status": status,
@@ -73,42 +75,42 @@ class Hooks:
             status=201,
         )
 
-    async def post(self, event: Record, attempt: int) -> int | None:
+    async def post(self, event: WebhookPayload, attempt: int) -> int | None:
         assert self.subscription
         ts = str(int(time.time()))
-        body = json.dumps(event, separators=(",", ":")).encode()
+        body = event.model_dump_json().encode()
         return await callback(
             self.url,
             body,
             {
                 "Content-Type": "application/json",
-                "X-Sim-Event-Id": event["id"],
+                "X-Sim-Event-Id": event.id,
                 "X-Sim-Delivery-Attempt": str(attempt),
                 "X-Sim-Timestamp": ts,
-                "X-Sim-Signature": sign(self.subscription["secret"], ts, body),
+                "X-Sim-Signature": sign(self.subscription.secret, ts, body),
             },
         )
 
-    async def deliver(self, event: Record) -> None:
+    async def deliver(self, event: WebhookPayload) -> None:
         for attempt, delay in enumerate((0, 2, 5, 15), 1):
             if delay:
                 await asyncio.sleep(delay)
             status = await self.post(event, attempt)
             if status and 200 <= status < 300:
                 return
-            log.warning("Callback %s attempt %d failed", event["id"], attempt)
+            log.warning("Callback %s attempt %d failed", event.id, attempt)
 
-    def schedule(self, event: Record) -> None:
+    def schedule(self, event: WebhookPayload) -> None:
         task = asyncio.create_task(self.deliver(event))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    def notify(self, msg: Record, mode: str) -> None:
+    def notify(self, msg: Message, mode: str) -> None:
         if not self.subscription or mode == "omit":
             return
-        event = self.event({"message_id": msg["id"], "thread_id": msg["thread_id"]})
+        event = self.event(msg)
         if mode == "hold":
-            self.held[msg["id"]] = event
+            self.held[msg.id] = event
         else:
             self.schedule(event)
             if mode == "duplicate":

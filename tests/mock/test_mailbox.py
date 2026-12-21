@@ -3,14 +3,7 @@ import asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from dwelly.mock.server import application
-
-AUTH = {"Authorization": "Bearer mail"}
-CTRL = {"Authorization": "Bearer control"}
-MAIL = {
-    "from": {"email": "aisha.rahman@example.com"},
-    "subject": "Lock",
-    "text": "broken",
-}
+from tests.mock.samples import AUTH, CTRL, MAIL
 
 
 def test_exchange() -> None:

@@ -6,7 +6,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from dwelly.mock.server import application
 from dwelly.mock.webhooks import sign
-from tests.mock.test_mailbox import AUTH, CTRL, MAIL
+from tests.mock.samples import AUTH, CTRL, MAIL
 
 
 def test_sign() -> None:

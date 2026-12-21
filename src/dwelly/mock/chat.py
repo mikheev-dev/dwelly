@@ -9,10 +9,12 @@ import secrets
 
 import aiohttp
 from aiohttp import web
+from pydantic import ValidationError
 
 from . import transport
 from .budget import MODEL, RATES, Budget
-from .mailbox import Mailbox, Record
+from .mailbox import Mailbox
+from .models import ChatCompletionRequest, Record
 
 MODELS = ["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5"]
 log = logging.getLogger(__name__)
@@ -182,8 +184,11 @@ class Chat:
         )
 
     async def complete(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        if not isinstance(body, dict) or not body.get("messages"):
+        try:
+            body = ChatCompletionRequest.model_validate_json(
+                await request.read()
+            ).model_dump()
+        except ValidationError:
             return failure(400, "invalid_request")
         if body.get("model") not in MODELS:
             return failure(400, "model_not_allowed")

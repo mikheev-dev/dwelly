@@ -5,7 +5,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from dwelly.mock.chat import MODELS
 from dwelly.mock.server import application
-from tests.mock.test_mailbox import AUTH, MAIL
+from tests.mock.samples import AUTH, MAIL
 
 
 def test_script() -> None:

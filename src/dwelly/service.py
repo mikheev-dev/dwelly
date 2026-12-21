@@ -8,19 +8,19 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from .diagnostics import failure_location
+from dwelly.diagnostics import failure_location
 
 log = logging.getLogger(__name__)
 
 
 async def serve() -> None:
-    from .api import API
-    from .cabinet import cabinet
-    from .delivery import Delivery
-    from .dispatcher import Dispatcher
-    from .mailbox import Reader
-    from .store import Store
-    from .webhook import Listener
+    from dwelly.infrastructure.api import API
+    from dwelly.infrastructure.store import Store
+    from dwelly.orchestration.delivery import Delivery
+    from dwelly.orchestration.dispatcher import Dispatcher
+    from dwelly.orchestration.mailbox import Reader
+    from dwelly.web.cabinet import OperatorCabinet
+    from dwelly.web.webhook import Listener
 
     base = os.environ["BASE_URL"]
     host = os.getenv("LISTEN_HOST", "127.0.0.1")
@@ -51,7 +51,10 @@ async def serve() -> None:
         try:
             for app, port in [
                 (callback, int(os.getenv("WEBHOOK_PORT", "8091"))),
-                (cabinet(reader), int(os.getenv("CABINET_PORT", "8092"))),
+                (
+                    OperatorCabinet(delivery).application(),
+                    int(os.getenv("CABINET_PORT", "8092")),
+                ),
             ]:
                 runner = web.AppRunner(app, access_log=None)
                 await runner.setup()

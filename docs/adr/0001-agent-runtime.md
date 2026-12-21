@@ -22,4 +22,4 @@ Revisit this decision if measured latency or availability requirements justify m
 
 ## Evidence
 
-See [startup](../../src/dwelly/service.py), [dispatcher tests](../../tests/test_dispatcher.py) and [receipt recovery tests](../../tests/test_delivery.py).
+See [startup](../../src/dwelly/service.py), [dispatcher tests](../../tests/orchestration/test_dispatcher.py) and [receipt recovery tests](../../tests/orchestration/test_delivery.py).

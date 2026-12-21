@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from dwelly.mock.budget import Budget
 from dwelly.mock.chat import MODELS
 from dwelly.mock.server import application
-from tests.mock.test_mailbox import AUTH, CTRL, MAIL
+from tests.mock.samples import AUTH, CTRL, MAIL
 
 
 def test_budget(tmp_path: Path) -> None:

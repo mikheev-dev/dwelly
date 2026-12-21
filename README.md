@@ -1,6 +1,6 @@
 # Dwelly mailbox
 
-[Architecture and class map](docs/architecture.md) · [Pydantic models](docs/architecture.md#pydantic-models) · [Architecture decisions](docs/architecture.md#architecture-decisions)
+[Package and class map](docs/architecture.md#package-map) · [Pydantic models](docs/architecture.md#pydantic-models) · [Architecture decisions](docs/architecture.md#architecture-decisions)
 
 Start with `docker compose up -d --build` and open [the cabinet](http://127.0.0.1:8092/). Use [the rehearsal commands](#rehearsal) for a fresh scenario. For local Python development install with `uv sync` (Python 3.14). The loopback mock stores synthetic mail in memory. Restarting it clears mail. Use a fresh agent database for a fresh mailbox. No actual email is delivered.
 
@@ -20,6 +20,10 @@ curl -sS -H 'Authorization: Bearer local-mail' 'http://127.0.0.1:8090/messages?d
 ```
 
 Send another injection with `in_reply_to` set to the observed outbound ID to continue that thread. Follow `next_cursor` until null, then keep the last `cursor` for the next poll. Advance simulated time with a control POST to `/_mock/advance` with `{"seconds":900}`. No clock notification is sent.
+
+## Code tour
+
+Follow [one email through the system](docs/architecture.md#follow-an-email), from the signed callback to the operator decision. The [agent entry point](src/dwelly/service.py) connects the components. The [mock server](src/dwelly/mock/server.py) runs independently with [its own Pydantic contracts](src/dwelly/mock/models.py).
 
 ## Implementation progress
 
@@ -72,7 +76,7 @@ The shared SQLite ledger at `.state/usage/claude.sqlite` reserves $0.50 or $6.10
 4. Check the logs for callback registration and readiness, then open [the cabinet](http://127.0.0.1:8092/). If the ping fails, look for a tunnel or path mismatch. Polling still runs every two real seconds. On a model error check discovery and configured names. A failed mailbox sync blocks sending.
 5. On a hold, read the evidence and decision log. Submit exact safe reply text to the indicated verified recipient or retry with the field empty. If a form is stale, reload it. On a possible duplicate case, attach only compatible evidence to the intended held case, then review it there. For uncertain delivery, inspect exact receipt candidates. Never resend merely because the HTTP response was lost.
 6. For a restart, keep the same database and mailbox. A different run needs a fresh path. Compare the case history with [usage](http://127.0.0.1:8092/usage) and the proxy call IDs. Scripted token counts are synthetic. Live pricing depends on the proxy.
-7. For the rule change, edit `HOURS` in [policy.py](src/dwelly/policy.py) and update the deadline test. The next startup refreshes open deadlines with a recorded start time. The prompt reads the same rule. Run `uv run pytest -q tests/test_policy.py tests/test_rehearsal.py` before resuming.
+7. For the rule change, edit `HOURS` in [policy.py](src/dwelly/domain/policy.py) and update the deadline test. The next startup refreshes open deadlines with a recorded start time. The prompt reads the same rule. Run `uv run pytest -q tests/domain/test_policy.py tests/test_rehearsal.py` before resuming.
 
 ## Scope and limits
 
