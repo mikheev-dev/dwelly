@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from dwelly.wire import (
+    Address,
     Contact,
     ContactList,
     ErrorResponse,
@@ -48,7 +49,19 @@ def test_message_accepts_spec_shape_and_dumps_from_alias() -> None:
     assert message.from_.email == "aisha.rahman@example.com"
     dumped = message.model_dump(by_alias=True)
     assert "from" in dumped and "from_" not in dumped
-    assert dumped["to"][0] == {"email": "office@northgatelets.example", "name": None}
+    assert dumped["to"][0] == {"email": "office@northgatelets.example"}
+    json_dumped = message.model_dump(mode="json", by_alias=True)
+    assert json_dumped["to"][0] == {"email": "office@northgatelets.example"}
+    assert json_dumped["from"]["name"] == "Aisha Rahman"
+
+
+def test_address_parses_null_or_missing_name_and_omits_it_on_dump() -> None:
+    assert Address.model_validate(
+        {"email": "a@b.example", "name": None}
+    ).model_dump() == {"email": "a@b.example"}
+    assert Address.model_validate({"email": "a@b.example"}).model_dump() == {
+        "email": "a@b.example"
+    }
 
 
 def test_message_keeps_extra_fields() -> None:

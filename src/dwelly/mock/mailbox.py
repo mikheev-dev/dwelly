@@ -101,7 +101,9 @@ class MockMailbox:
         return self._append(
             direction="inbound",
             sender=self._address(sender.email, sender.name),
-            to=to if to is not None else [self.agency],
+            to=[self._address(a.email, a.name) for a in to]
+            if to is not None
+            else [self.agency],
             cc=[],
             subject=subject,
             text=text,

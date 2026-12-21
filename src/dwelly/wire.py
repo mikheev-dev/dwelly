@@ -1,9 +1,16 @@
 """Wire models for the mailbox API, shaped exactly as `openapi.json` components."""
 
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    model_serializer,
+)
 
 Role = Literal["tenant", "landlord", "contractor"]
 Direction = Literal["inbound", "outbound"]
@@ -22,6 +29,16 @@ class WireModel(BaseModel):
 class Address(WireModel):
     email: str
     name: str | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_missing_name(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        """The spec's `name` is an optional string, not nullable: leave it out when unknown."""
+        data = handler(self)
+        if data.get("name") is None:
+            data.pop("name", None)
+        return data
 
 
 class MessageHeaders(WireModel):

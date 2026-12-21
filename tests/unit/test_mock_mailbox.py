@@ -251,3 +251,18 @@ def test_contacts_without_filters_is_400() -> None:
     with pytest.raises(MailboxError) as info:
         box.contacts(None, None)
     assert info.value.status == 400 and info.value.code == "bad_request"
+
+
+def test_receive_fills_custom_recipient_names_from_contacts() -> None:
+    box, _ = make_mailbox()
+    message = box.receive(
+        Address(email="stranger@example.org"),
+        "s",
+        "t",
+        to=[
+            Address(email="Peter@Lindqvist.example"),
+            Address(email="nobody@example.org"),
+        ],
+    )
+    assert message.to[0].name == "Peter Lindqvist"
+    assert message.to[1].name is None
