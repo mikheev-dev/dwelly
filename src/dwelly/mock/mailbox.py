@@ -31,11 +31,14 @@ MAX_LIMIT = 100
 
 
 class Scenario(BaseModel):
+    """`scenario.json`: the agency's own address and the contact book."""
+
     agency: Address
     contacts: list[Contact]
 
 
 async def load_scenario(path: Path | None = None) -> Scenario:
+    """Read and validate the scenario file (default: the one next to this module)."""
     text = await asyncio.to_thread((path or DEFAULT_SCENARIO).read_text)
     return Scenario.model_validate(json.loads(text))
 
@@ -56,16 +59,20 @@ class SimClock:
         self.advanced = timedelta()
 
     def now(self) -> datetime:
+        """The current simulated time (timezone-aware)."""
         elapsed = (self.monotonic() - self.origin) * self.factor
         return self.start + timedelta(seconds=elapsed) + self.advanced
 
     def advance(self, minutes: float) -> None:
+        """Jump forward by `minutes` of simulated time; `ValueError` unless positive."""
         if minutes <= 0:
             raise ValueError("minutes must be positive")
         self.advanced += timedelta(minutes=minutes)
 
 
 class MailboxError(Exception):
+    """A failure with the spec's HTTP `status` and error `code`; the server turns it into an error body."""
+
     def __init__(self, status: int, code: str, message: str) -> None:
         super().__init__(message)
         self.status = status
@@ -74,6 +81,13 @@ class MailboxError(Exception):
 
 
 class MockMailbox:
+    """The mock's in-memory mailbox: messages, threads, cursors and the contact book.
+
+    Behaves like the real API as `openapi.json` describes it. Used by `MockServer`; tests drive
+    it directly. Message ids and cursors carry `run_token`, so ones from an earlier mock run
+    are rejected (that is what makes the agent's cursor "resync" path testable).
+    """
+
     def __init__(
         self,
         agency: Address,
@@ -95,6 +109,7 @@ class MockMailbox:
     # Public methods are async (the mock's service API, D16); the core below is plain in-memory code.
 
     async def send(self, req: SendMessage) -> Message:
+        """Store an outbound message from the agency; `MailboxError` 404 if `in_reply_to` is unknown."""
         return self._append(
             direction="outbound",
             sender=self.agency,
@@ -113,6 +128,7 @@ class MockMailbox:
         in_reply_to: str | None = None,
         to: list[Address] | None = None,
     ) -> Message:
+        """Store an inbound message (a person writing to the agency); a missing name is looked up in the contacts."""
         return self._append(
             direction="inbound",
             sender=self._address(sender.email, sender.name),
@@ -126,6 +142,7 @@ class MockMailbox:
         )
 
     async def get(self, message_id: str) -> Message:
+        """The message, or `MailboxError` 404."""
         return self.find(message_id)
 
     def find(self, message_id: str) -> Message:
@@ -135,6 +152,7 @@ class MockMailbox:
         return message
 
     async def contacts(self, email: str | None, role: str | None) -> list[Contact]:
+        """Filter the contact book (email case-insensitive); 400 unless a filter is given."""
         if email is None and role is None:
             raise MailboxError(
                 400, "bad_request", "Give at least one filter: email or role."
@@ -156,6 +174,12 @@ class MockMailbox:
         direction: str | None,
         limit: int = 50,
     ) -> MessageList:
+        """One page after `cursor`, oldest first, filtered by `since` and `direction`.
+
+        `cursor` is a position in the whole log, not in the filtered list, so a filter does not
+        skip messages. `next_cursor` is set when more matches remain. 422 for a bad limit or a
+        cursor from another run.
+        """
         if not 1 <= limit <= MAX_LIMIT:
             raise MailboxError(
                 422, "validation_failed", f"limit must be between 1 and {MAX_LIMIT}."
@@ -215,6 +239,7 @@ class MockMailbox:
         text: str,
         in_reply_to: str | None,
     ) -> Message:
+        """Add a message to the log; a reply joins its parent's thread, anything else starts one."""
         parent = self.find(in_reply_to) if in_reply_to is not None else None
         if parent is None:
             self.thread_count += 1

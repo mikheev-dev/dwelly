@@ -1,0 +1,34 @@
+# The interview setup: the agent against the live server, no mock.
+# Start with: docker compose -f compose.live.yaml up
+services:
+  db:
+    image: postgres:17
+    environment:
+      # A local-only database, not a secret.
+      POSTGRES_USER: dwelly
+      POSTGRES_PASSWORD: dwelly
+      POSTGRES_DB: dwelly
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./.state/pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dwelly -d dwelly"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  agent:
+    build: .
+    command: ["dwelly"]
+    restart: unless-stopped
+    environment:
+      BASE_URL: ${BASE_URL:?set BASE_URL in .env}
+      API_KEY: ${API_KEY:?set API_KEY in .env}
+      DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
+    volumes:
+      - ./src:/app/src
+      - ./.state:/app/.state
+    depends_on:
+      db:
+        condition: service_healthy

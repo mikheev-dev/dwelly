@@ -50,7 +50,11 @@ class ApiError(Exception):
 
 
 class MailboxApi:
-    """Async client; use as `async with MailboxApi(url, key) as api`."""
+    """Async client for the mailbox API; use as `async with MailboxApi(url, key) as api`.
+
+    Every failure surfaces as `ApiError`. Used by `MailboxSync` (and later the case agent's tools).
+    Pass `session` to share one; otherwise the client opens and closes its own.
+    """
 
     def __init__(
         self,
@@ -87,6 +91,7 @@ class MailboxApi:
         direction: Direction | None = None,
         limit: int | None = None,
     ) -> MessageList:
+        """One page of `GET /messages`; `None` filters are left out of the query."""
         params = {
             "cursor": cursor,
             "since": since,
@@ -117,12 +122,14 @@ class MailboxApi:
             cursor = page.next_cursor
 
     async def get_message(self, message_id: str) -> Message:
+        """`GET /messages/{id}`; raises `ApiError` with status 404 for an unknown id."""
         operation = "GET /messages/{id}"
         path = f"/messages/{urllib.parse.quote(message_id, safe='')}"
         status, data = await self.request("GET", path, operation)
         return self.parse(operation, Message, data, status)
 
     async def send(self, req: SendMessage) -> Message:
+        """`POST /messages`: sends real mail, not idempotent; a retry may send a second copy."""
         body = req.model_dump(by_alias=True, exclude_none=True, mode="json")
         status, data = await self.request("POST", "/messages", json_body=body)
         return self.parse("POST /messages", Message, data, status)
@@ -130,6 +137,7 @@ class MailboxApi:
     async def contacts(
         self, email: str | None = None, role: Role | None = None
     ) -> list[Contact]:
+        """`GET /contacts`; the API requires at least one of `email` and `role`."""
         status, data = await self.request(
             "GET", "/contacts", params={"email": email, "role": role}
         )
@@ -138,6 +146,7 @@ class MailboxApi:
     def parse[T: BaseModel](
         self, operation: str, model: type[T], data: Any, status: int
     ) -> T:
+        """Validate a decoded body as `model`; a mismatch is an `ApiError` (`bad_response`)."""
         try:
             return model.model_validate(data)
         except ValidationError:
@@ -188,6 +197,7 @@ class MailboxApi:
         return status, self.decode(operation, status, text)
 
     def decode(self, operation: str, status: int, text: str) -> Any:
+        """Parse a body as JSON; for status 400 and up raise `ApiError` from the spec's error body."""
         try:
             data = json.loads(text)
         except json.JSONDecodeError:

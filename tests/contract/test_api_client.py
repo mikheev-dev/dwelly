@@ -1,3 +1,5 @@
+"""`MailboxApi` against a stub server: requests sent, errors mapped to `ApiError`."""
+
 import asyncio
 import logging
 import socket

@@ -1,3 +1,5 @@
+"""`FakeModelClient`: scripted replies, recorded calls, errors."""
+
 from typing import Any
 
 import pytest

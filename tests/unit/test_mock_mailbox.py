@@ -1,3 +1,5 @@
+"""`MockMailbox` and `SimClock`: threads, cursors, filters, contacts (no HTTP)."""
+
 import json
 import re
 from datetime import UTC, datetime

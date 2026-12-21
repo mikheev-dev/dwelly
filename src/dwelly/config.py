@@ -35,6 +35,7 @@ class EnvSettings(BaseSettings):
 
     @classmethod
     def load(cls) -> Self:
+        """Read the environment; raise `ConfigError` (variable names only) when it is wrong."""
         try:
             return cls()
         except ValidationError as error:
@@ -42,6 +43,7 @@ class EnvSettings(BaseSettings):
 
     @classmethod
     def env_name(cls, field_name: str) -> str:
+        """The environment variable a field is read from (alias, or prefix plus field name)."""
         alias = cls.model_fields[field_name].validation_alias
         if isinstance(alias, str):
             return alias
@@ -57,6 +59,7 @@ class EnvSettings(BaseSettings):
 
     @classmethod
     def describe(cls, error: ValidationError) -> str:
+        """One line naming each bad variable and what it must be; no values."""
         problems = []
         for detail in error.errors(include_input=False):
             field_name = cls.field_for(str(detail["loc"][0]))
@@ -72,21 +75,26 @@ class EnvSettings(BaseSettings):
 
 
 class Settings(EnvSettings):
-    """Settings of the agent (names from the brief)."""
+    """Settings of the agent (names from the brief); built by `Settings.load()` in `main()`."""
 
     base_url: Annotated[str, Field(min_length=1, description="a URL")]
     api_key: Annotated[SecretStr, Field(min_length=1, description="a non-empty key")]
+    # Holds the database password, hence a secret.
+    database_url: Annotated[
+        SecretStr, Field(min_length=1, description="a PostgreSQL URL")
+    ]
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
 
     @field_validator("base_url")
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:
+        """Paths are appended to `base_url`, so it must not end with `/`."""
         return value.rstrip("/")
 
 
 class MockSettings(EnvSettings):
-    """Settings of the local mock mailbox server (`MOCK_` prefix)."""
+    """Settings of the local mock server (`MOCK_` prefix, except the shared and Anthropic names)."""
 
     model_config = SettingsConfigDict(env_prefix="MOCK_")
 

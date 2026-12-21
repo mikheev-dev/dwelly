@@ -1,3 +1,5 @@
+"""Wire models against the spec's examples, and the time helpers."""
+
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path

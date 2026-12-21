@@ -1,3 +1,5 @@
+"""Logging setup and `log_context`."""
+
 import logging
 from collections.abc import Iterator
 from pathlib import Path

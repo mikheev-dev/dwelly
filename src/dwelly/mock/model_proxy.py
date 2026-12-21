@@ -1,4 +1,8 @@
-"""The mock's OpenAI-compatible proxy: checks the model, forwards to Anthropic, logs cost."""
+"""The mock's OpenAI-compatible proxy: checks the model, forwards to Anthropic, logs cost.
+
+The agent's `ModelClient` talks to it as to the live model server; only the mock holds the real
+Anthropic key. A running cost counter caps spending (`MockSettings.max_usd`).
+"""
 
 import asyncio
 import json
@@ -52,22 +56,27 @@ UPSTREAM_TIMEOUT_S = 300
 
 
 def openai_error(status: int, code: str, message: str, kind: str) -> web.Response:
+    """An error body in OpenAI's shape (not the mailbox API's), so the SDK parses it."""
     body = {"error": {"message": message, "type": kind, "code": code}}
     return web.json_response(body, status=status)
 
 
 def cost_usd(upstream_model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Price of one call from `PRICES`."""
     price_in, price_out = PRICES[upstream_model]
     return (prompt_tokens * price_in + completion_tokens * price_out) / 1_000_000
 
 
 @dataclass(frozen=True)
 class Usage:
+    """Token counts of one upstream answer."""
+
     prompt_tokens: int
     completion_tokens: int
 
     @classmethod
     def from_body(cls, body: Any) -> Usage:
+        """Read `usage` from a decoded body; missing or odd values count as 0."""
         usage = body.get("usage") if isinstance(body, dict) else None
         usage = usage if isinstance(usage, dict) else {}
         return cls(
@@ -77,7 +86,11 @@ class Usage:
 
 
 class ModelProxy:
-    """Routes `/v1/models`, `/v1/chat/completions` and `/v1/decisions` for one mock."""
+    """Routes `/v1/models`, `/v1/chat/completions` and `/v1/decisions` for one mock.
+
+    State: a call counter and the total USD spent, so it lives as long as the mock process.
+    Each call is also appended to `state_dir/mock/model_calls.jsonl`.
+    """
 
     def __init__(
         self, settings: MockSettings, session: aiohttp.ClientSession | None = None
@@ -91,6 +104,7 @@ class ModelProxy:
         self.log_path = settings.state_dir / "mock" / "model_calls.jsonl"
 
     def routes(self) -> list[web.RouteDef]:
+        """The proxy's routes, for `MockServer.build`."""
         return [
             web.get("/v1/models", self.models),
             web.post("/v1/chat/completions", self.chat),
@@ -98,6 +112,7 @@ class ModelProxy:
         ]
 
     async def lifespan(self, app: web.Application) -> AsyncIterator[None]:
+        """App cleanup context: open the upstream session at start (unless given) and close it at stop."""
         owned = self.session is None
         if self.session is None:
             self.session = aiohttp.ClientSession(
@@ -122,6 +137,7 @@ class ModelProxy:
         )
 
     async def chat(self, request: web.Request) -> web.Response:
+        """Validate the request (model allowed, no streaming, budget left), then `forward` it."""
         try:
             body = await request.json()
         except json.JSONDecodeError, UnicodeDecodeError:
@@ -163,6 +179,10 @@ class ModelProxy:
     async def forward(
         self, call_id: str, model: str, body: dict[str, Any]
     ) -> web.Response:
+        """Send the request to Anthropic under the mapped model; any failure becomes a 502.
+
+        Adds `X-Sim-Call-Id` to the answer, the id the agent stores with its call record.
+        """
         upstream_model = MAPPED_MODELS.get(model, HAIKU)
         if model not in MAPPED_MODELS:
             logger.info("substituting %s with %s", model, upstream_model)
@@ -206,6 +226,7 @@ class ModelProxy:
         )
 
     async def post_upstream(self, payload: dict[str, Any]) -> tuple[bytes, int]:
+        """POST to the upstream with the real key; returns the raw body and status."""
         if self.session is None:
             raise RuntimeError("the proxy session starts with the app")
         headers = {"Authorization": f"Bearer {self.upstream_key}"}
@@ -223,6 +244,7 @@ class ModelProxy:
         cost: float,
         latency_ms: float,
     ) -> None:
+        """Log the call and append it to the JSONL file; a file error is logged, not raised."""
         row = {
             "id": call_id,
             "model": model,
@@ -266,6 +288,7 @@ def describe_upstream_error(raw: bytes) -> str:
 
 
 def append_line(path: Path, line: str) -> None:
+    """Append one line, creating folders; blocking, so call it through `asyncio.to_thread`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")

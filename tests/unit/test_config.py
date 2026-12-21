@@ -1,3 +1,5 @@
+"""`Settings` and `MockSettings`: defaults, validation and error messages that hide values."""
+
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -8,6 +10,7 @@ from dwelly.config import ConfigError, MockSettings, Settings
 ENV_NAMES = (
     "BASE_URL",
     "API_KEY",
+    "DATABASE_URL",
     "DWELLY_STATE_DIR",
     "LOG_LEVEL",
     "MOCK_HOST",
@@ -30,25 +33,42 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
+DB_URL = "postgresql://user:db-pass@db:5432/dwelly"
+
+
 def set_env(env: pytest.MonkeyPatch, **values: str) -> None:
     for name, value in values.items():
         env.setenv(name, value)
 
 
 def test_settings_requires_base_url(env: pytest.MonkeyPatch) -> None:
-    set_env(env, API_KEY="k")
+    set_env(env, API_KEY="k", DATABASE_URL=DB_URL)
     with pytest.raises(ConfigError, match="missing environment variable BASE_URL"):
         Settings.load()
 
 
 def test_settings_requires_api_key(env: pytest.MonkeyPatch) -> None:
-    set_env(env, BASE_URL="http://x")
+    set_env(env, BASE_URL="http://x", DATABASE_URL=DB_URL)
     with pytest.raises(ConfigError, match="missing environment variable API_KEY"):
         Settings.load()
 
 
+def test_settings_requires_database_url(env: pytest.MonkeyPatch) -> None:
+    set_env(env, BASE_URL="http://x", API_KEY="k")
+    with pytest.raises(ConfigError, match="missing environment variable DATABASE_URL"):
+        Settings.load()
+
+
+def test_settings_hides_database_url(env: pytest.MonkeyPatch) -> None:
+    set_env(env, BASE_URL="http://x", API_KEY="k", DATABASE_URL=DB_URL)
+    settings = Settings.load()
+    assert settings.database_url.get_secret_value() == DB_URL
+    assert "db-pass" not in repr(settings)
+    assert "db-pass" not in str(settings)
+
+
 def test_settings_empty_base_url_counts_as_missing(env: pytest.MonkeyPatch) -> None:
-    set_env(env, BASE_URL="", API_KEY="k")
+    set_env(env, BASE_URL="", API_KEY="k", DATABASE_URL=DB_URL)
     with pytest.raises(ConfigError, match="BASE_URL"):
         Settings.load()
 
@@ -56,7 +76,7 @@ def test_settings_empty_base_url_counts_as_missing(env: pytest.MonkeyPatch) -> N
 def test_settings_defaults_and_trailing_slash_stripped(
     env: pytest.MonkeyPatch,
 ) -> None:
-    set_env(env, BASE_URL="http://x/api/", API_KEY="k")
+    set_env(env, BASE_URL="http://x/api/", API_KEY="k", DATABASE_URL=DB_URL)
     settings = Settings.load()
     assert settings.base_url == "http://x/api"
     assert settings.api_key.get_secret_value() == "k"
@@ -71,6 +91,7 @@ def test_settings_overrides(env: pytest.MonkeyPatch) -> None:
         API_KEY="k",
         DWELLY_STATE_DIR="/tmp/s",
         LOG_LEVEL="DEBUG",
+        DATABASE_URL=DB_URL,
     )
     settings = Settings.load()
     assert settings.state_dir == Path("/tmp/s")
@@ -78,14 +99,16 @@ def test_settings_overrides(env: pytest.MonkeyPatch) -> None:
 
 
 def test_settings_repr_hides_api_key(env: pytest.MonkeyPatch) -> None:
-    set_env(env, BASE_URL="http://x", API_KEY="secret-key")
+    set_env(env, BASE_URL="http://x", API_KEY="secret-key", DATABASE_URL=DB_URL)
     settings = Settings.load()
     assert "secret-key" not in repr(settings)
     assert "secret-key" not in str(settings)
 
 
 def test_bad_log_level_rejected_without_value(env: pytest.MonkeyPatch) -> None:
-    set_env(env, BASE_URL="http://x", API_KEY="k", LOG_LEVEL="VERBOSE")
+    set_env(
+        env, BASE_URL="http://x", API_KEY="k", LOG_LEVEL="VERBOSE", DATABASE_URL=DB_URL
+    )
     with pytest.raises(ConfigError, match="LOG_LEVEL") as info:
         Settings.load()
     assert "VERBOSE" not in str(info.value)

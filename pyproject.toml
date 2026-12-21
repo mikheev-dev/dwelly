@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "aiohttp>=3.14.5",
+    "asyncpg>=0.32.0",
     "openai>=3.74.1",
     "pydantic>=2,<3",
     "pydantic-settings>=2.16.4",
@@ -27,9 +28,11 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "--strict-markers --import-mode=importlib -m 'not live and not smoke'"
 markers = [
     "unit: fast isolated tests of pure logic",
+    "db: tests of `Store` on a real Postgres (docker compose up -d db)",
     "component: tests of one component with its collaborators faked",
     "contract: tests that check behaviour against openapi.json",
     "e2e: end-to-end tests against a locally started mock server",

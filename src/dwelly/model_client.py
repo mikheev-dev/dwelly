@@ -45,7 +45,11 @@ class CallRecord:
 
 
 class ModelClient:
-    """Model calls as the brief shows them: `AsyncOpenAI(base_url=BASE_URL + "/v1")`."""
+    """Model calls as the brief shows them: `AsyncOpenAI(base_url=BASE_URL + "/v1")`.
+
+    Each call returns the result and a `CallRecord` for the caller to store (`Store.record_model_call`).
+    The caller owns retries and budget; this class never retries.
+    """
 
     def __init__(
         self, base_url: str, api_key: str, model: str, timeout_s: float = 300
@@ -59,12 +63,17 @@ class ModelClient:
         )
 
     async def aclose(self) -> None:
+        """Close the HTTP client."""
         await self.client.close()
 
     async def json[T: BaseModel](
         self, purpose: str, output: type[T], messages: Messages
     ) -> tuple[T, CallRecord]:
-        """Strict structured output, parsed into `output`."""
+        """Strict structured output, parsed into `output`.
+
+        Raises `ModelError` for a refusal, empty content or output that fails the schema;
+        transport and API errors from the `openai` SDK pass through.
+        """
         try:
             completion, record = await self.call(
                 purpose, messages, response_format=output
@@ -81,7 +90,11 @@ class ModelClient:
     async def tools(
         self, purpose: str, messages: Messages, tools: list[Any]
     ) -> tuple[ParsedChatCompletionMessage[Any], CallRecord]:
-        """`tools` come from `openai.pydantic_function_tool(ArgsModel)`."""
+        """One step of a tool loop; `tools` come from `openai.pydantic_function_tool(ArgsModel)`.
+
+        Returns the assistant message (text and/or parsed tool calls). `ModelError` when tool
+        arguments do not match their schema.
+        """
         try:
             completion, record = await self.call(purpose, messages, tools=tools)
         except ValidationError:
@@ -93,6 +106,7 @@ class ModelClient:
     async def call(
         self, purpose: str, messages: Messages, **options: Any
     ) -> tuple[ParsedChatCompletion[Any], CallRecord]:
+        """Send one request through the SDK and build its `CallRecord` (id from the proxy's header)."""
         started = time.perf_counter()
         raw = await self.client.chat.completions.with_raw_response.parse(
             model=self.model, messages=messages, **options

@@ -1,4 +1,8 @@
-"""Logging setup and per-call context ids."""
+"""Logging setup and per-call context ids.
+
+Every module logs through `logging`; `log_context` adds ids (case, message, run, call) to the
+lines it covers, so one email can be followed through sync, runs and model calls.
+"""
 
 import logging
 from collections.abc import Iterator, Mapping
@@ -46,15 +50,18 @@ class ServiceHandlerMixin:
 
 
 class ServiceStreamHandler(ServiceHandlerMixin, logging.StreamHandler):
-    pass
+    """Console handler installed by `setup_logging`."""
 
 
 class ServiceFileHandler(ServiceHandlerMixin, logging.FileHandler):
-    pass
+    """File handler installed by `setup_logging`."""
 
 
 def setup_logging(service: str, state_dir: Path, level: str = "INFO") -> Path:
-    """Log to the console and to `state_dir/logs/<service>-<timestamp>.log`; return that path."""
+    """Log to the console and to `state_dir/logs/<service>-<timestamp>.log`; return that path.
+
+    Replaces handlers from an earlier call, so calling it twice does not duplicate lines.
+    """
     logs_dir = state_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     path = logs_dir / f"{service}-{datetime.now():%Y%m%d-%H%M%S}.log"

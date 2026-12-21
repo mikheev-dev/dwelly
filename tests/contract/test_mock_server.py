@@ -1,3 +1,5 @@
+"""The mock's HTTP routes: auth, errors, control routes, request logging."""
+
 import asyncio
 import json
 from collections.abc import Awaitable, Callable

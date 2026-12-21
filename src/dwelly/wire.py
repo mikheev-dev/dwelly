@@ -1,4 +1,7 @@
-"""Wire models for the mailbox API, shaped exactly as `openapi.json` components."""
+"""Wire models for the mailbox API, shaped exactly as `openapi.json` components.
+
+Shared by the agent's client (`api`), the store (messages are kept as these) and the mock server.
+"""
 
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -23,10 +26,14 @@ Email = Annotated[str, StringConstraints(pattern=EMAIL_PATTERN)]
 
 
 class WireModel(BaseModel):
+    """Base of all wire models: unknown fields are kept, so a spec addition is not lost."""
+
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
 
 class Address(WireModel):
+    """An email address with an optional display name."""
+
     email: str
     name: str | None = None
 
@@ -42,12 +49,16 @@ class Address(WireModel):
 
 
 class MessageHeaders(WireModel):
+    """RFC 5322 threading headers of a message."""
+
     message_id: str
     in_reply_to: str | None
     references: list[str]
 
 
 class Message(WireModel):
+    """An email, inbound or outbound (spec `Message`); `from_` is the `from` field."""
+
     id: str
     thread_id: str
     direction: Direction
@@ -62,12 +73,16 @@ class Message(WireModel):
 
 
 class MessageList(WireModel):
+    """One page of `GET /messages`: `next_cursor` is None on the last page, `cursor` is for the next poll."""
+
     messages: list[Message]
     next_cursor: str | None
     cursor: str
 
 
 class SendMessage(WireModel):
+    """Request body of `POST /messages`; the limits are the spec's."""
+
     to: list[Email] = Field(min_length=1, max_length=10)
     cc: list[Email] = Field(default_factory=list, max_length=10)
     subject: str | None = Field(default=None, max_length=300)
@@ -76,17 +91,23 @@ class SendMessage(WireModel):
 
 
 class ApprovalLimit(WireModel):
+    """The most a landlord lets the agency spend on a property without asking."""
+
     amount: float
     currency: str
 
 
 class Property(WireModel):
+    """A property a contact is linked to, with its spending limit."""
+
     id: str
     address: str
     approval_limit: ApprovalLimit
 
 
 class Contact(WireModel):
+    """A known person: tenant, landlord or contractor (spec `Contact`)."""
+
     email: str
     name: str
     role: Role
@@ -96,15 +117,21 @@ class Contact(WireModel):
 
 
 class ContactList(WireModel):
+    """Response of `GET /contacts`."""
+
     contacts: list[Contact]
 
 
 class ErrorDetail(WireModel):
+    """The `code` and human `message` of an API error."""
+
     code: str
     message: str
 
 
 class ErrorResponse(WireModel):
+    """Body of every API error: `{"error": {...}}`."""
+
     error: ErrorDetail
 
 

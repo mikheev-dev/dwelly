@@ -11,6 +11,8 @@ from dwelly.model_client import CallRecord, Messages
 
 @dataclass(frozen=True)
 class FakeCall:
+    """One ask recorded by `FakeModelClient`, for assertions in tests."""
+
     purpose: str
     messages: Messages
     output: type[BaseModel] | None = None
@@ -43,6 +45,7 @@ class FakeModelClient:
         return self.next_reply(purpose), self.record(purpose, messages)
 
     def next_reply(self, purpose: str) -> Any:
+        """Pop the next scripted reply; `LookupError` when the script is empty, else raise a scripted error."""
         replies = self.script.get(purpose)
         if not replies:
             raise LookupError(f"no scripted reply left for purpose {purpose!r}")
@@ -52,6 +55,7 @@ class FakeModelClient:
         return reply
 
     def record(self, purpose: str, messages: Messages) -> CallRecord:
+        """A zero-cost `CallRecord` with a sequential id."""
         return CallRecord(
             call_id=f"fake-{len(self.calls):04d}",
             purpose=purpose,

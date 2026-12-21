@@ -1,4 +1,8 @@
-"""HTTP face of the mock mailbox: the spec's routes plus `/_mock/*` control routes."""
+"""HTTP face of the mock mailbox: the spec's routes plus `/_mock/*` control routes.
+
+Translates requests to `MockMailbox` calls and `MailboxError`s to the spec's error bodies.
+The mailbox routes use the agent's API key, the `/_mock/*` routes a separate control key.
+"""
 
 import hmac
 import json
@@ -38,6 +42,8 @@ Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 class InboundBody(WireModel):
+    """Body of `POST /_mock/inbound`: a person's email to the agency."""
+
     from_: Address = Field(alias="from")
     subject: str | None = None
     text: str
@@ -46,10 +52,13 @@ class InboundBody(WireModel):
 
 
 class AdvanceBody(WireModel):
+    """Body of `POST /_mock/advance`: jump the simulated clock forward."""
+
     minutes: float = Field(gt=0)
 
 
 def error_response(status: int, code: str, message: str) -> web.Response:
+    """The spec's error body (`{"error": {"code", "message"}}`) with `status`."""
     body = ErrorResponse(error=ErrorDetail(code=code, message=message))
     return web.json_response(body.model_dump(mode="json"), status=status)
 
@@ -61,6 +70,7 @@ def model_response(model: BaseModel, status: int = 200) -> web.Response:
 
 
 def invalid(message: str) -> MailboxError:
+    """A 422 `validation_failed` error (raise it)."""
     return MailboxError(422, "validation_failed", message)
 
 
@@ -73,6 +83,7 @@ def describe_validation(error: ValidationError) -> str:
 
 
 async def read_body[T: BaseModel](request: web.Request, model: type[T]) -> T:
+    """Parse the JSON body as `model`; bad JSON or fields raise a 422 `MailboxError`."""
     try:
         payload = await request.json()
     except json.JSONDecodeError, UnicodeDecodeError:
@@ -84,6 +95,7 @@ async def read_body[T: BaseModel](request: web.Request, model: type[T]) -> T:
 
 
 def query_choice[T](request: web.Request, name: str, kind: Any) -> T | None:
+    """A query parameter validated as `kind` (a type or `Literal`); None when absent, 422 when invalid."""
     value = request.query.get(name)
     if value is None:
         return None
@@ -94,7 +106,10 @@ def query_choice[T](request: web.Request, name: str, kind: Any) -> T | None:
 
 
 class MockServer:
-    """Request handlers and middleware over one mailbox."""
+    """Request handlers and middleware over one `MockMailbox` and its `SimClock`.
+
+    Also owns the `ModelProxy`, whose routes are added to the same app.
+    """
 
     def __init__(
         self,
@@ -109,6 +124,7 @@ class MockServer:
         self.clock = clock
 
     def build(self) -> web.Application:
+        """The aiohttp app: middlewares, all routes and the proxy's session lifecycle."""
         app = web.Application(middlewares=[self.log_requests, self.guard])
         app.add_routes(
             [
@@ -129,6 +145,7 @@ class MockServer:
     async def log_requests(
         self, request: web.Request, handler: Handler
     ) -> web.StreamResponse:
+        """Log one line per request, with the message id when a handler set it."""
         started = time.perf_counter()
         status = 500
         try:
@@ -171,6 +188,7 @@ class MockServer:
             return error_response(405, "method_not_allowed", "Method not allowed.")
 
     async def list_messages(self, request: web.Request) -> web.Response:
+        """`GET /messages`."""
         since_text = request.query.get("since")
         try:
             since = parse_time(since_text) if since_text is not None else None
@@ -201,6 +219,7 @@ class MockServer:
         return model_response(ContactList(contacts=contacts))
 
     async def inbound(self, request: web.Request) -> web.Response:
+        """`POST /_mock/inbound`: how a test or script plays a correspondent."""
         body = await read_body(request, InboundBody)
         message = await self.mailbox.receive(
             body.from_, body.subject, body.text, body.in_reply_to, body.to
@@ -209,6 +228,7 @@ class MockServer:
         return model_response(message, 201)
 
     async def advance(self, request: web.Request) -> web.Response:
+        """`POST /_mock/advance`: move simulated time forward; answers with the new time."""
         self.clock.advance((await read_body(request, AdvanceBody)).minutes)
         return await self.read_clock(request)
 

@@ -1,0 +1,97 @@
+-- Applied by `Store.open()` at every start: every statement must be idempotent.
+-- Later changes are `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` lines at the end.
+
+-- Mail exactly as the API returned it (`body`); a few columns are lifted out for queries.
+CREATE TABLE IF NOT EXISTS messages (
+    id          text PRIMARY KEY,
+    thread_id   text NOT NULL,
+    direction   text NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+    date        timestamptz NOT NULL,
+    body        jsonb NOT NULL,
+    inserted_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages (thread_id);
+CREATE INDEX IF NOT EXISTS messages_date_idx ON messages (date);
+
+-- A case: one issue being handled for the agency (a repair, a rent question, ...), possibly
+-- spanning several threads. Mail is linked to it through `case_messages`.
+-- status: open/waiting are the agent's; needs_operator (agent stopped), manual (operator took
+--   it) and closed are not run.
+-- handled_upto: highest `events.seq` a finished run has seen; an email/decision event above it
+--   means the case needs a run.
+-- summary: for navigation only; the agent re-reads the emails themselves.
+CREATE TABLE IF NOT EXISTS cases (
+    id           bigserial PRIMARY KEY,
+    title        text NOT NULL,
+    status       text NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'waiting', 'needs_operator', 'manual', 'closed')),
+    urgency      text NOT NULL DEFAULT 'routine'
+                 CHECK (urgency IN ('emergency', 'urgent', 'routine')),
+    deadline     timestamptz,
+    waiting_for  text,
+    summary      text NOT NULL DEFAULT '',
+    property_id  text,
+    handled_upto bigint NOT NULL DEFAULT 0,
+    -- the run id working on the case, NULL when free; set and cleared by Store.claim_case,
+    -- finish_case, release_claim and release_all_claims (no timestamp: a restart frees all)
+    claimed_by   text,
+    updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- People involved in a case (tenant, landlord, contractor); `role` and `name` may be unknown.
+CREATE TABLE IF NOT EXISTS case_parties (
+    case_id bigint NOT NULL REFERENCES cases (id) ON DELETE CASCADE,
+    email   text NOT NULL,
+    role    text,
+    name    text,
+    PRIMARY KEY (case_id, email)
+);
+
+-- Links a message to a case (many-to-many: one email can concern several cases).
+-- `excerpt` is the part of the email that matters to this case.
+CREATE TABLE IF NOT EXISTS case_messages (
+    case_id    bigint NOT NULL REFERENCES cases (id) ON DELETE CASCADE,
+    message_id text NOT NULL REFERENCES messages (id),
+    excerpt    text NOT NULL DEFAULT '',
+    PRIMARY KEY (case_id, message_id)
+);
+
+-- A case's history, one row per happening (linked email, operator decision, quote, ...).
+-- `seq` is global and increasing, so it orders events across cases; events of kind 'email' and
+-- 'decision' make a case need a run (see `handled_upto`). `data` holds kind-specific details,
+-- `sim_time` is the mock's simulated time when known.
+CREATE TABLE IF NOT EXISTS events (
+    seq      bigserial PRIMARY KEY,
+    case_id  bigint NOT NULL REFERENCES cases (id) ON DELETE CASCADE,
+    kind     text NOT NULL,
+    text     text NOT NULL DEFAULT '',
+    data     jsonb NOT NULL DEFAULT '{}',
+    sim_time timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS events_case_idx ON events (case_id, seq);
+
+-- Every language-model call, stored in full for debugging. `call_id` is the model server's
+-- `X-Sim-Call-Id`; `case_id` is NULL for calls not tied to a case (and after the case is deleted);
+-- `error` is set when the call's output could not be used.
+CREATE TABLE IF NOT EXISTS model_calls (
+    id                bigserial PRIMARY KEY,
+    call_id           text NOT NULL,
+    purpose           text NOT NULL,
+    model             text NOT NULL,
+    case_id           bigint REFERENCES cases (id) ON DELETE SET NULL,
+    request           jsonb NOT NULL,
+    response          jsonb NOT NULL,
+    prompt_tokens     integer NOT NULL,
+    completion_tokens integer NOT NULL,
+    latency_ms        integer NOT NULL,
+    error             text,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS model_calls_case_idx ON model_calls (case_id);
+
+-- Small facts as key/value text; today only the mail cursor (`Store.cursor`).
+CREATE TABLE IF NOT EXISTS kv (
+    key   text PRIMARY KEY,
+    value text NOT NULL
+);

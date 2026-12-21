@@ -1,4 +1,21 @@
 services:
+  db:
+    image: postgres:17
+    environment:
+      # A local-only database, not a secret.
+      POSTGRES_USER: dwelly
+      POSTGRES_PASSWORD: dwelly
+      POSTGRES_DB: dwelly
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./.state/pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dwelly -d dwelly"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   mock:
     build: .
     command: ["dwelly-mock"]
@@ -13,3 +30,22 @@ services:
     volumes:
       - ./src:/app/src
       - ./.state:/app/.state
+
+  agent:
+    build: .
+    command: ["dwelly"]
+    restart: unless-stopped
+    environment:
+      # Written here, not read from .env, so no .env value can leak into a rehearsal.
+      BASE_URL: http://mock:8090
+      API_KEY: mocked
+      DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
+    # The cabinet (phase 6) will listen on 8092.
+    volumes:
+      - ./src:/app/src
+      - ./.state:/app/.state
+    depends_on:
+      db:
+        condition: service_healthy
+      mock:
+        condition: service_started

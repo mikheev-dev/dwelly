@@ -26,6 +26,10 @@ Small Python service/CLI built in a time-boxed session. Favor simple, readable c
   name them `format_links`, not `_format_links`. A leading `_` reads as
   protected/private; use it only for class internals that callers must not touch.
 - Log with `logging`, not print
+- In-code docs: every module starts with a docstring (what it is, where it sits in the flow); every class says what it is
+  responsible for and who uses it; public functions and methods get a docstring when the signature does not tell the whole
+  story (side effects, errors raised, idempotency, transactions, ordering). Do not restate type hints; comments explain *why*.
+  The package docstring in `src/dwelly/__init__.py` holds the module map; keep it current when modules change.
 - LLM/API calls go through one thin wrapper module (easy to mock in tests)
 - Keep I/O at the edges; keep business logic pure and testable
 

@@ -1,3 +1,5 @@
+"""The mock's answers checked against `openapi.json`."""
+
 import asyncio
 import json
 from pathlib import Path
