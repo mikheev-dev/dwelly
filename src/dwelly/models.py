@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field
 
 type Record = dict[str, Any]
 type Urgency = Literal["emergency", "urgent", "routine"]
@@ -55,7 +55,6 @@ class Case(BaseModel):
     status: Literal["open", "needs_operator", "closed"] = "open"
     ready: bool = True
     reason: str = ""
-    hold: str = ""
     instruction: str = ""
     turns: int = 0
 
@@ -67,8 +66,27 @@ class Case(BaseModel):
     def sent(self, action: str) -> Entry | None:
         return next((m for m in reversed(self.history) if m.action == action), None)
 
+    @computed_field
+    @property
+    def hold(self) -> str:
+        return f"{self.id}-{self.revision}" if self.status == "needs_operator" else ""
+
+    def resume(self, reason: str = "") -> None:
+        self.status = "open"
+        self.ready = True
+        self.reason = reason
+
+    def close(self, reason: str) -> None:
+        self.status = "closed"
+        self.ready = False
+        self.reason = reason
+
+    def wait(self, reason: str) -> None:
+        self.status = "open"
+        self.ready = False
+        self.reason = reason
+
     def pause(self, reason: str) -> None:
         self.status = "needs_operator"
         self.ready = False
         self.reason = reason
-        self.hold = f"{self.id}-{self.revision}"

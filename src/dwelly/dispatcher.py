@@ -13,24 +13,22 @@ log = logging.getLogger(__name__)
 
 
 def stop(case: Case, action: Action) -> None:
-    case.ready = False
-    case.reason = action.reason
     last = case.history[-1]
     write = WRITES.get(last.action)
     if write and write.outcome == "staff" and action.name == "wait_for":
-        case.reason = f"Acknowledgement sent ({last.id}). Waiting for staff follow-up."
+        case.wait(f"Acknowledgement sent ({last.id}). Waiting for staff follow-up.")
         return
     if action.name == "hand_over":
         case.pause(action.reason)
     elif action.name == "wait_for" and write and write.outcome == "reply":
-        case.reason = f"Waiting for {last.email} ({last.id}) · {action.reason}"
+        case.wait(f"Waiting for {last.email} ({last.id}) · {action.reason}")
     elif (
         action.name == "resolve"
         and write
         and write.outcome == "final"
         and not case.deadline
     ):
-        case.status = "closed"
+        case.close(action.reason)
     else:
         case.pause("Unsupported stop. Check outstanding work and evidence.")
 

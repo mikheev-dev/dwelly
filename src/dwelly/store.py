@@ -104,8 +104,6 @@ class Store:
         if not c.id:
             c.id = self.db.execute("INSERT INTO cases DEFAULT VALUES").lastrowid
         c.revision += 1
-        if c.status == "needs_operator":
-            c.hold = f"{c.id}-{c.revision}"
         self.db.execute(
             "UPDATE cases SET body=? WHERE id=?", (c.model_dump_json(), c.id)
         )
@@ -215,13 +213,10 @@ class Store:
             candidate.history.append(c.history[0])
             self.order_history(candidate)
             candidate.urgency = min((candidate.urgency, c.urgency), key=RANK.index)
-            candidate.reason = (
+            candidate.pause(
                 f"Linked {c.history[0].id}. Review new evidence before returning."
             )
-            c.status = "closed"
-            c.ready = False
-            c.hold = ""
-            c.reason = f"Assigned to case {target}"
+            c.close(f"Assigned to case {target}")
             self.event(target, "operator", candidate.reason)
             self.event(cid, "operator", c.reason)
             self.save(c)
@@ -232,11 +227,8 @@ class Store:
             c = self.check_hold(cid, rev, hold)
             if self.has_uncertain(cid):
                 raise ValueError("Uncertain delivery")
-            c.status = "open"
-            c.hold = ""
+            c.resume()
             c.instruction = instruction
-            c.ready = True
             c.turns = 0
-            c.reason = ""
             self.event(cid, "operator", f"rev {rev} {instruction or 'retry'}")
             self.save(c)

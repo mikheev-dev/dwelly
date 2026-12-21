@@ -57,12 +57,8 @@ class Delivery:
                 )
             )
             c.turns += 1
-            if c.reason.startswith("Uncertain delivery"):
-                c.status = "open"
-                c.hold = ""
-            if c.status == "open":
-                c.reason = "Sent " + name
-                c.ready = True
+            if c.status == "open" or c.reason.startswith("Uncertain delivery"):
+                c.resume("Sent " + name)
             if (
                 recipient == c.history[0].email
                 and c.history[-2].action == ""

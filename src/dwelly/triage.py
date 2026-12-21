@@ -116,9 +116,7 @@ def attach(c: Case, m: Message, issue: Issue, role: str) -> None:
     if c.unanswered_since:
         c.deadline = deadline(c.unanswered_since, c.urgency)
     if c.status != "needs_operator":
-        c.status = "open"
-        c.ready = True
-        c.reason = ""
+        c.resume()
     if priority == "emergency" or HANDOVER.search(text) or issue.review:
         c.pause(
             f"{priority} · {issue.topic}. Review the evidence and decide the next response."

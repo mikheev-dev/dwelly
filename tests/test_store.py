@@ -69,3 +69,23 @@ def test_store_transaction_and_queries() -> None:
     s.log_call(0, "b", {"stage": "triage"})
     assert s.usage(1) == [{"id": "a", "case": 1, "stage": "case"}]
     assert len(s.usage()) == 2 and len(s.usage(0)) == 1
+
+
+def test_case_transitions_and_hold_revisions() -> None:
+    s = Store(":memory:", "demo")
+    c = Case(topic="lock")
+    c.pause("review")
+    with s.db:
+        s.save(c)
+    assert (c.status, c.ready, c.hold) == ("needs_operator", False, "1-1")
+    with s.db:
+        s.save(c)
+    assert s.get(1).hold == "1-2"
+    c.wait("owner")
+    assert (c.status, c.ready, c.reason, c.hold) == ("open", False, "owner", "")
+    c.pause("review")
+    c.close("resolved")
+    assert (c.status, c.ready, c.reason, c.hold) == ("closed", False, "resolved", "")
+    c.pause("review")
+    c.resume()
+    assert (c.status, c.ready, c.reason, c.hold) == ("open", True, "", "")
