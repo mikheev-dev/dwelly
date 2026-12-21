@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from .agent import CaseAgent
 from .mailbox import Reader
 from .models import Case
+from .policy import Blocked
 from .tools import WRITES, Action
 
 log = logging.getLogger(__name__)
@@ -74,7 +75,9 @@ class Dispatcher:
             log.warning("Case %s stopped (%s)", c.id, type(exc).__name__)
             if self.store.get(c.id).revision == c.revision:
                 c.pause(
-                    f"Action blocked ({type(exc).__name__}). Check evidence before retry."
+                    str(exc)
+                    if isinstance(exc, Blocked)
+                    else f"Action blocked ({type(exc).__name__}). Check evidence before retry."
                 )
                 with self.store.db:
                     self.store.save(c)

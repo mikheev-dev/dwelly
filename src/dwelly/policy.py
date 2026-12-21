@@ -184,6 +184,14 @@ def render(case: Case, name: str, contacts: list[Record]) -> Record:
             }
         raise Blocked("Unverified requester")
     if name == "staff_reply" and case.instruction:
+        if first.role not in ("landlord", "tenant") or re.search(
+            r"£|approv|authori|proceed|booked|accept the quote",
+            case.instruction,
+            re.IGNORECASE,
+        ):
+            raise Blocked(
+                "Only non-binding staff replies to verified residents or owners"
+            )
         return reply(first, case.instruction)
     if (
         case.instruction

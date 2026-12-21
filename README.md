@@ -20,6 +20,6 @@ Send another injection with `in_reply_to` set to the observed outbound ID to con
 - [x] Local mailbox, contacts, clock, signed callbacks, synthetic chat and budget ledger
 - [x] Case agent, typed tools, SQLite history, triage, priority dispatch, receipt recovery
 - [x] Repair, pet, privacy and approval rules
-- [ ] HTTP client and staff cabinet
+- [x] HTTP client and staff cabinet
 - [ ] Agent startup, Docker Compose deployment
 - [ ] Automated end-to-end stories and Claude rehearsal
