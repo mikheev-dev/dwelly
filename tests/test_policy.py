@@ -13,3 +13,16 @@ def test_policy() -> None:
     assert not needs_approval(Decimal(200), Decimal(200), "GBP")
     assert needs_approval(Decimal("200.01"), Decimal(200), "GBP")
     assert needs_approval(Decimal(200), Decimal(200), "EUR")
+
+
+def test_triage_examples_follow_urgency_rules() -> None:
+    from dwelly.policy import EMERGENCY, URGENT, WINTER_HEATING
+    from dwelly.triage import PROMPT
+
+    day = datetime(2026, 1, 1, tzinfo=UTC)
+    for example in (*EMERGENCY, WINTER_HEATING):
+        assert example in PROMPT and urgency(example, day, "urgent") == "emergency"
+    for example in URGENT:
+        assert example in PROMPT and urgency(example, day) == "urgent"
+        assert urgency(example, day, "emergency") == "emergency"
+    assert urgency(WINTER_HEATING, day.replace(month=7)) == "routine"

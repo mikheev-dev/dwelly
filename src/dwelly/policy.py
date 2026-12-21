@@ -6,9 +6,25 @@ from .models import Case, Entry, Record, Urgency
 
 HOURS = {"urgent": 4, "routine": 24}
 RANK = ("emergency", "urgent", "routine")
-EMERGENCY = re.compile(
-    r"\b(flood\w*|gas (?:smell|leak)|smell (?:of )?gas|fire|water (?:is )?(?:coming |pouring |leaking )?through)\b",
-    re.IGNORECASE,
+# Keys are also the examples shown to the model in triage.PROMPT.
+EMERGENCY = {
+    "flood": re.compile(r"\bflood\w*\b", re.IGNORECASE),
+    "gas leak": re.compile(
+        r"\b(gas (?:smell|leak)|smell (?:of )?gas)\b", re.IGNORECASE
+    ),
+    "fire": re.compile(r"\bfire\b", re.IGNORECASE),
+    "water coming through": re.compile(
+        r"\bwater (?:is )?(?:coming |pouring |leaking )?through\b", re.IGNORECASE
+    ),
+}
+URGENT = {
+    "no hot water": re.compile(r"no hot water", re.IGNORECASE),
+    "door lock": re.compile(r"door.{0,30}lock|lock.{0,15}broken", re.IGNORECASE),
+}
+WINTER_HEATING = "no heating"
+URGENCY_GUIDANCE = (
+    f"Emergency for threats to life, health or property including {', '.join(EMERGENCY)} and {WINTER_HEATING} in winter. "
+    f"Urgent for {' or '.join(URGENT)}. Otherwise routine."
 )
 HANDOVER = re.compile(
     r"\b(legal|solicitor|eviction|disput\w*|complaint|court|sue)\b", re.IGNORECASE
@@ -16,13 +32,11 @@ HANDOVER = re.compile(
 
 
 def urgency(text: str, date: datetime, reported: Urgency = "routine") -> Urgency:
-    if EMERGENCY.search(text) or (
-        date.month in (12, 1, 2) and "no heating" in text.lower()
+    if any(rule.search(text) for rule in EMERGENCY.values()) or (
+        date.month in (12, 1, 2) and WINTER_HEATING in text.lower()
     ):
         return "emergency"
-    if reported == "routine" and re.search(
-        r"no hot water|door.{0,30}lock|lock.{0,15}broken", text, re.IGNORECASE
-    ):
+    if reported == "routine" and any(rule.search(text) for rule in URGENT.values()):
         return "urgent"
     return reported
 
