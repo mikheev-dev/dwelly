@@ -147,7 +147,7 @@ class MockServer:
             else self.settings.api_key
         )
         given = request.headers.get("Authorization", "")
-        if not hmac.compare_digest(given, f"Bearer {expected}"):
+        if not hmac.compare_digest(given.encode(), f"Bearer {expected}".encode()):
             return error_response(401, "unauthorized", "Missing or unknown API key.")
         try:
             return await handler(request)

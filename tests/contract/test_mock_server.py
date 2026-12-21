@@ -340,3 +340,16 @@ def test_unknown_route_uses_error_shape(
         assert error_code(await response.json()) == "not_found"
 
     run(mock_app, scenario)
+
+
+def test_non_ascii_authorization_is_401(
+    mock_app: web.Application,
+    bearer: Callable[[str], dict[str, str]],
+) -> None:
+    async def scenario(client: TestClient) -> None:
+        for path in ("/messages", "/_mock/clock"):
+            response = await client.get(path, headers=bearer("é"))
+            assert response.status == 401, path
+            assert error_code(await response.json()) == "unauthorized"
+
+    run(mock_app, scenario)
