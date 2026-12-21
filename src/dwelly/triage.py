@@ -1,11 +1,15 @@
 import json
+import logging
 import re
 from dataclasses import dataclass
 
 from .agent import Gateway
+from .diagnostics import failure_location
 from .models import Case, Entry, Message, Record, Strict, Urgency
 from .policy import HANDOVER, RANK, URGENCY_GUIDANCE, deadline, urgency
 from .store import Store
+
+log = logging.getLogger(__name__)
 
 
 class Issue(Strict):
@@ -216,6 +220,7 @@ async def route(store: Store, api: Gateway, m: Message) -> None:
                 return
         raise ValueError("Unstable case links")
     except (ValueError, TypeError, KeyError, RuntimeError, TimeoutError) as exc:
+        log.warning("Triage failed for %s (%s)", m.id, failure_location(exc))
         fallback = Issue(
             topic="unassigned",
             case_id=0,

@@ -1,9 +1,13 @@
+import logging
 import secrets
 
+from .diagnostics import failure_location
 from .mailbox import Reader
 from .models import Case, Entry, Message, Record
 from .policy import render
 from .tools import WRITES, Action
+
+log = logging.getLogger(__name__)
 
 
 class Delivery:
@@ -29,7 +33,8 @@ class Delivery:
             if not matches(receipt, payload):
                 raise ValueError("Mismatched receipt")
             self.confirm(ref, c.id, a.name, receipt)
-        except RuntimeError, TimeoutError, ValueError, KeyError, TypeError:
+        except (RuntimeError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+            log.warning("Case %s delivery uncertain (%s)", c.id, failure_location(exc))
             self.uncertain(c.id)
 
     def uncertain(self, cid: int) -> None:

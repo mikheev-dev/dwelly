@@ -83,3 +83,7 @@ The shared SQLite ledger at `.state/usage/claude.sqlite` reserves $0.50 or $6.10
 ## Rehearsal evidence
 
 The first real-model run exposed a repeat handover. The agent now dispatches a staff-approved acknowledgement once after checking the revision and recipient. The second Docker run completed the repair and the interleaved staff handover with Haiku 4.5. Across both, 37 calls returned 74,582 input tokens and 4,775 output tokens. The ledger estimated $0.098457 with no pending charges. These are development results, separate from interview pricing.
+
+### Changing the workflow
+
+Define a new outbound action in `tools.WRITES` with its contact role and expected outcome. Keep delivery permissions and message wording in `policy.render`. Urgency examples in the triage prompt come from the patterns in `policy.py`. Test routing decisions directly with `triage.match_issue`. Use the transition methods on `Case` for holds, waits, closure and resumption. Agent SQL belongs in `Store`. Failure logs include traceback locations and omit exception values.

@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import pytest
+
 from dwelly.dispatcher import Dispatcher
 from dwelly.mailbox import Reader
 from dwelly.models import Record
@@ -78,3 +80,22 @@ def test_sent_action_outcomes() -> None:
             assert "staff follow-up" in c.reason
         elif not final:
             assert c.history[0].email in c.reason
+
+
+def test_failure_logging_keeps_location_and_omits_private_data(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def run() -> None:
+        s = Store(":memory:", "demo")
+        api = AsyncMock()
+        api.chat.side_effect = KeyError("private-email-body")
+        d = Dispatcher(Reader(s, api), AsyncMock())
+        c = sample()
+        with s.db:
+            s.save(c)
+        await d.work(c)
+        assert s.get(c.id).hold
+
+    asyncio.run(run())
+    assert "KeyError" in caplog.text and "dispatcher.py:" in caplog.text
+    assert "private-email-body" not in caplog.text

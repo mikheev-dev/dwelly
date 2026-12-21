@@ -2,10 +2,13 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import suppress
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
+
+from .diagnostics import failure_location
 
 log = logging.getLogger(__name__)
 
@@ -77,11 +80,9 @@ async def serve() -> None:
                     reader.changed.set()
                 except (ValueError, KeyError, RuntimeError, TypeError) as exc:
                     reader.health = "sync failed"
-                    log.warning("Mailbox sync failed (%s)", type(exc).__name__)
-                try:
+                    log.warning("Mailbox sync failed (%s)", failure_location(exc))
+                with suppress(TimeoutError):
                     await asyncio.wait_for(listener.wake.wait(), 2)
-                except TimeoutError:
-                    pass
         finally:
             tasks = list(reader.pending.values())
             if worker:

@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 
 from .agent import CaseAgent
+from .diagnostics import failure_location
 from .mailbox import Reader
 from .models import Case
 from .policy import Blocked
@@ -71,7 +72,7 @@ class Dispatcher:
             RuntimeError,
             TimeoutError,
         ) as exc:
-            log.warning("Case %s stopped (%s)", c.id, type(exc).__name__)
+            log.warning("Case %s stopped (%s)", c.id, failure_location(exc))
             if self.store.get(c.id).revision == c.revision:
                 c.pause(
                     str(exc)
@@ -84,7 +85,7 @@ class Dispatcher:
     def finished(self, c: Case, task: asyncio.Task[None]) -> None:
         self.running.pop(c.id, None)
         if not task.cancelled() and (exc := task.exception()):
-            log.error("Case %s failed with %s", c.id, type(exc).__name__)
+            log.error("Case %s failed with %s", c.id, failure_location(exc))
             if self.store.get(c.id).revision == c.revision:
                 c.pause("Internal error. Check service logs before retrying.")
                 with self.store.db:
