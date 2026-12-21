@@ -1,95 +1,107 @@
-"""Settings read from environment variables.
+"""Settings read from environment variables with `pydantic-settings`.
 
 Error messages name the variable and the problem, never the value.
 """
 
-import math
-import os
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated, Literal, Self
+
+from pydantic import AwareDatetime, Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Shared by agent and mock; an alias is read as is, without the class's env prefix.
+StateDir = Annotated[
+    Path, Field(validation_alias="DWELLY_STATE_DIR", description="a directory path")
+]
+LogLevel = Annotated[
+    Literal["DEBUG", "INFO", "WARNING", "ERROR"],
+    Field(
+        validation_alias="LOG_LEVEL", description="one of DEBUG, INFO, WARNING, ERROR"
+    ),
+]
 
 
 class ConfigError(Exception):
     """An environment variable is missing or invalid."""
 
 
-def required(env: Mapping[str, str], name: str) -> str:
-    value = env.get(name)
-    if not value:
-        raise ConfigError(f"missing environment variable {name}")
-    return value
+class EnvSettings(BaseSettings):
+    """Base for settings classes: environment only (Compose provides it), no `.env` file."""
 
-
-def parse_port(env: Mapping[str, str], name: str, default: int) -> int:
-    try:
-        return int(env.get(name, default))
-    except ValueError:
-        raise ConfigError(f"{name} must be an integer") from None
-
-
-def parse_positive_float(env: Mapping[str, str], name: str, default: float) -> float:
-    try:
-        value = float(env.get(name, default))
-    except ValueError:
-        raise ConfigError(f"{name} must be a positive number") from None
-    if not math.isfinite(value) or value <= 0:
-        raise ConfigError(f"{name} must be a positive number")
-    return value
-
-
-def parse_aware_datetime(env: Mapping[str, str], name: str, default: str) -> datetime:
-    try:
-        value = datetime.fromisoformat(env.get(name, default))
-    except ValueError:
-        raise ConfigError(f"{name} must be an ISO 8601 timestamp") from None
-    if value.tzinfo is None:
-        raise ConfigError(f"{name} must include a timezone")
-    return value
-
-
-@dataclass(frozen=True)
-class Settings:
-    """Settings of the agent."""
-
-    base_url: str
-    api_key: str = field(repr=False)
-    state_dir: Path
-    log_level: str
+    model_config = SettingsConfigDict(
+        frozen=True, hide_input_in_errors=True, extra="ignore"
+    )
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
-        return cls(
-            base_url=required(env, "BASE_URL").rstrip("/"),
-            api_key=required(env, "API_KEY"),
-            state_dir=Path(env.get("DWELLY_STATE_DIR", ".state")),
-            log_level=env.get("LOG_LEVEL", "INFO"),
-        )
-
-
-@dataclass(frozen=True)
-class MockSettings:
-    """Settings of the local mock mailbox server."""
-
-    host: str
-    port: int
-    api_key: str = field(repr=False)
-    control_key: str = field(repr=False)
-    time_factor: float
-    start: datetime
-    state_dir: Path
-    log_level: str
+    def load(cls) -> Self:
+        try:
+            return cls()
+        except ValidationError as error:
+            raise ConfigError(cls.describe(error)) from None
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] = os.environ) -> MockSettings:
-        return cls(
-            host=env.get("MOCK_HOST", "127.0.0.1"),
-            port=parse_port(env, "MOCK_PORT", 8090),
-            api_key=env.get("MOCK_API_KEY", "mocked"),
-            control_key=env.get("MOCK_CONTROL_KEY", "mock-control"),
-            time_factor=parse_positive_float(env, "MOCK_TIME_FACTOR", 20),
-            start=parse_aware_datetime(env, "MOCK_START", "2026-04-13T09:00:00Z"),
-            state_dir=Path(env.get("DWELLY_STATE_DIR", ".state")),
-            log_level=env.get("LOG_LEVEL", "INFO"),
-        )
+    def env_name(cls, field_name: str) -> str:
+        alias = cls.model_fields[field_name].validation_alias
+        if isinstance(alias, str):
+            return alias
+        return (cls.model_config.get("env_prefix", "") + field_name).upper()
+
+    @classmethod
+    def field_for(cls, location: str) -> str:
+        """Errors name an aliased field by its alias; map it back to the field."""
+        for field_name, field_info in cls.model_fields.items():
+            if field_info.validation_alias == location:
+                return field_name
+        return location
+
+    @classmethod
+    def describe(cls, error: ValidationError) -> str:
+        problems = []
+        for detail in error.errors(include_input=False):
+            field_name = cls.field_for(str(detail["loc"][0]))
+            name = cls.env_name(field_name)
+            description = cls.model_fields[field_name].description
+            if detail["type"] == "missing":
+                problems.append(f"missing environment variable {name}")
+            elif description:
+                problems.append(f"{name} must be {description}")
+            else:
+                problems.append(f"{name} is invalid")
+        return "; ".join(problems)
+
+
+class Settings(EnvSettings):
+    """Settings of the agent (names from the brief)."""
+
+    base_url: Annotated[str, Field(min_length=1, description="a URL")]
+    api_key: Annotated[SecretStr, Field(min_length=1, description="a non-empty key")]
+    state_dir: StateDir = Path(".state")
+    log_level: LogLevel = "INFO"
+
+    @field_validator("base_url")
+    @classmethod
+    def strip_trailing_slash(cls, value: str) -> str:
+        return value.rstrip("/")
+
+
+class MockSettings(EnvSettings):
+    """Settings of the local mock mailbox server (`MOCK_` prefix)."""
+
+    model_config = SettingsConfigDict(env_prefix="MOCK_")
+
+    host: str = "127.0.0.1"
+    port: Annotated[
+        int, Field(ge=1, le=65535, description="an integer from 1 to 65535")
+    ] = 8090
+    api_key: SecretStr = SecretStr("mocked")
+    control_key: SecretStr = SecretStr("mock-control")
+    time_factor: Annotated[
+        float, Field(gt=0, allow_inf_nan=False, description="a positive number")
+    ] = 20.0
+    start: Annotated[
+        AwareDatetime,
+        Field(description="an ISO 8601 timestamp with a timezone"),
+    ] = datetime(2026, 4, 13, 9, 0, tzinfo=UTC)
+    state_dir: StateDir = Path(".state")
+    log_level: LogLevel = "INFO"

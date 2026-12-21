@@ -141,11 +141,12 @@ class MockServer:
     @web.middleware
     async def guard(self, request: web.Request, handler: Handler) -> web.StreamResponse:
         """Check the bearer key and turn every failure into the spec's error shape."""
-        expected = (
+        key = (
             self.settings.control_key
             if request.path.startswith(CONTROL_PREFIX)
             else self.settings.api_key
         )
+        expected = key.get_secret_value()
         given = request.headers.get("Authorization", "")
         if not hmac.compare_digest(
             given.encode("utf-8", "surrogateescape"), f"Bearer {expected}".encode()
@@ -167,7 +168,7 @@ class MockServer:
         except ValueError:
             raise invalid("Invalid query parameter: since.") from None
         limit = query_choice(request, "limit", int)
-        page = self.mailbox.page(
+        page = await self.mailbox.page(
             request.query.get("cursor"),
             since,
             query_choice(request, "direction", Direction),
@@ -176,23 +177,23 @@ class MockServer:
         return model_response(page)
 
     async def send_message(self, request: web.Request) -> web.Response:
-        message = self.mailbox.send(await read_body(request, SendMessage))
+        message = await self.mailbox.send(await read_body(request, SendMessage))
         request[MESSAGE_ID] = message.id
         return model_response(message, 201)
 
     async def read_message(self, request: web.Request) -> web.Response:
         request[MESSAGE_ID] = request.match_info["id"]
-        return model_response(self.mailbox.get(request.match_info["id"]))
+        return model_response(await self.mailbox.get(request.match_info["id"]))
 
     async def find_contacts(self, request: web.Request) -> web.Response:
-        contacts = self.mailbox.contacts(
+        contacts = await self.mailbox.contacts(
             request.query.get("email"), query_choice(request, "role", Role)
         )
         return model_response(ContactList(contacts=contacts))
 
     async def inbound(self, request: web.Request) -> web.Response:
         body = await read_body(request, InboundBody)
-        message = self.mailbox.receive(
+        message = await self.mailbox.receive(
             body.from_, body.subject, body.text, body.in_reply_to, body.to
         )
         request[MESSAGE_ID] = message.id

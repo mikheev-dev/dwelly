@@ -7,6 +7,6 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    settings = Settings.from_env()
+    settings = Settings.load()
     setup_logging("agent", settings.state_dir, settings.log_level)
     logger.info("agent starting")

@@ -1,5 +1,6 @@
-"""In-memory mailbox logic of the mock server. Pure: no I/O except loading the scenario."""
+"""In-memory mailbox logic of the mock server. No I/O except loading the scenario (in a thread)."""
 
+import asyncio
 import json
 import re
 import secrets
@@ -34,8 +35,9 @@ class Scenario(BaseModel):
     contacts: list[Contact]
 
 
-def load_scenario(path: Path | None = None) -> Scenario:
-    return Scenario.model_validate(json.loads((path or DEFAULT_SCENARIO).read_text()))
+async def load_scenario(path: Path | None = None) -> Scenario:
+    text = await asyncio.to_thread((path or DEFAULT_SCENARIO).read_text)
+    return Scenario.model_validate(json.loads(text))
 
 
 class SimClock:
@@ -90,7 +92,9 @@ class MockMailbox:
         self.by_id: dict[str, Message] = {}
         self.thread_count = 0
 
-    def send(self, req: SendMessage) -> Message:
+    # Public methods are async (the mock's service API, D16); the core below is plain in-memory code.
+
+    async def send(self, req: SendMessage) -> Message:
         return self._append(
             direction="outbound",
             sender=self.agency,
@@ -101,7 +105,7 @@ class MockMailbox:
             in_reply_to=req.in_reply_to,
         )
 
-    def receive(
+    async def receive(
         self,
         sender: Address,
         subject: str | None,
@@ -121,17 +125,23 @@ class MockMailbox:
             in_reply_to=in_reply_to,
         )
 
-    def get(self, message_id: str) -> Message:
+    async def get(self, message_id: str) -> Message:
+        return self.find(message_id)
+
+    def find(self, message_id: str) -> Message:
         message = self.by_id.get(message_id)
         if message is None:
             raise MailboxError(404, "not_found", "No message with this id.")
         return message
 
-    def contacts(self, email: str | None, role: str | None) -> list[Contact]:
+    async def contacts(self, email: str | None, role: str | None) -> list[Contact]:
         if email is None and role is None:
             raise MailboxError(
                 400, "bad_request", "Give at least one filter: email or role."
             )
+        return self.matching_contacts(email, role)
+
+    def matching_contacts(self, email: str | None, role: str | None) -> list[Contact]:
         return [
             contact
             for contact in self.contacts_list
@@ -139,7 +149,7 @@ class MockMailbox:
             and (role is None or contact.role == role)
         ]
 
-    def page(
+    async def page(
         self,
         cursor: str | None,
         since: datetime | None,
@@ -191,7 +201,7 @@ class MockMailbox:
 
     def _address(self, email: str, name: str | None = None) -> Address:
         if name is None:
-            known = self.contacts(email, None) if email else []
+            known = self.matching_contacts(email, None) if email else []
             name = known[0].name if known else None
         return Address(email=email, name=name)
 
@@ -205,7 +215,7 @@ class MockMailbox:
         text: str,
         in_reply_to: str | None,
     ) -> Message:
-        parent = self.get(in_reply_to) if in_reply_to is not None else None
+        parent = self.find(in_reply_to) if in_reply_to is not None else None
         if parent is None:
             self.thread_count += 1
             thread_id = f"thr_{self.run_token}{self.thread_count}"

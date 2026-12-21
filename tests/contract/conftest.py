@@ -1,5 +1,6 @@
 """Shared fixtures for contract tests: a mock app with a fake clock and auth headers."""
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -42,7 +43,7 @@ def tick(monotonic: FakeMonotonic) -> Callable[[float], None]:
 
 @pytest.fixture
 def mailbox(monotonic: FakeMonotonic) -> MockMailbox:
-    scenario = load_scenario()
+    scenario = asyncio.run(load_scenario())
     clock = SimClock(START, 20, monotonic)
     return MockMailbox(scenario.agency, scenario.contacts, clock)
 
@@ -50,9 +51,7 @@ def mailbox(monotonic: FakeMonotonic) -> MockMailbox:
 @pytest.fixture
 def mock_app(mailbox: MockMailbox) -> web.Application:
     """A fresh mock server app over `mailbox`; build a TestServer from it."""
-    settings = MockSettings.from_env(
-        {"MOCK_API_KEY": API_KEY, "MOCK_CONTROL_KEY": CONTROL_KEY}
-    )
+    settings = MockSettings(api_key=API_KEY, control_key=CONTROL_KEY)
     return create_app(settings, mailbox, mailbox.clock)
 
 

@@ -44,7 +44,7 @@ def test_list_pages_and_incremental_cursor(
     mock_app: web.Application, mailbox: MockMailbox
 ) -> None:
     for number in range(5):
-        mailbox.receive(AISHA, f"S{number}", "text", None, None)
+        asyncio.run(mailbox.receive(AISHA, f"S{number}", "text", None, None))
 
     async def scenario(api: MailboxApi) -> None:
         first = await api.list_page(limit=2)
@@ -57,7 +57,7 @@ def test_list_pages_and_incremental_cursor(
         again, cursor = await api.list_messages(cursor)
         assert again == []
 
-        fresh = mailbox.receive(AISHA, "New", "text", None, None)
+        fresh = await mailbox.receive(AISHA, "New", "text", None, None)
         newer, _ = await api.list_messages(cursor)
         assert [m.id for m in newer] == [fresh.id]
 
@@ -160,14 +160,14 @@ def test_list_messages_follows_pages_past_the_max_page_size(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     for number in range(120):
-        mailbox.receive(AISHA, f"S{number}", "text")
+        asyncio.run(mailbox.receive(AISHA, f"S{number}", "text"))
 
     async def scenario(api: MailboxApi) -> None:
         messages, cursor = await api.list_messages()
         assert [m.subject for m in messages] == [f"S{n}" for n in range(120)]
         again, cursor = await api.list_messages(cursor)
         assert again == []
-        fresh = mailbox.receive(AISHA, "New", "text")
+        fresh = await mailbox.receive(AISHA, "New", "text")
         newer, _ = await api.list_messages(cursor)
         assert [m.id for m in newer] == [fresh.id]
 
@@ -181,7 +181,7 @@ def test_list_messages_follows_pages_past_the_max_page_size(
 def test_get_message_id_cannot_reach_another_route(
     mock_app: web.Application, mailbox: MockMailbox
 ) -> None:
-    real = mailbox.receive(AISHA, "S", "text")
+    real = asyncio.run(mailbox.receive(AISHA, "S", "text"))
 
     async def scenario(api: MailboxApi) -> None:
         for sneaky in (f"x/../{real.id}", "../contacts?role=tenant"):

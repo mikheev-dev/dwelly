@@ -121,7 +121,7 @@ def test_spec_send_example_is_accepted(
 ) -> None:
     async def go() -> None:
         async with TestClient(TestServer(mock_app)) as client:
-            parent = mailbox.receive(Address(email=AISHA), "Door", "x")
+            parent = await mailbox.receive(Address(email=AISHA), "Door", "x")
             body = SEND_EXAMPLE | {"in_reply_to": parent.id}
             response = await client.post("/messages", json=body, headers=mail_auth)
             assert response.status == 201

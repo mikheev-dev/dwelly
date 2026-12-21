@@ -6,6 +6,9 @@ from typing import Any
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from dwelly.config import MockSettings
+from dwelly.mock import build_app
+
 AISHA = {"email": "aisha.rahman@example.com", "name": "Aisha Rahman"}
 
 
@@ -372,3 +375,15 @@ def test_invalid_utf8_authorization_is_401(mock_app: web.Application) -> None:
         assert json.loads(body)["error"]["code"] == "unauthorized"
 
     asyncio.run(go())
+
+
+async def test_build_app_serves_the_scenario() -> None:
+    settings = MockSettings(api_key="build-key", control_key="build-control")
+    app = await build_app(settings)
+    async with TestClient(TestServer(app)) as client:
+        headers = {"Authorization": "Bearer build-key"}
+        response = await client.get(
+            "/contacts?email=aisha.rahman@example.com", headers=headers
+        )
+        assert response.status == 200
+        assert (await response.json())["contacts"][0]["name"] == "Aisha Rahman"

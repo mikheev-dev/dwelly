@@ -18,6 +18,10 @@ Small Python service/CLI built in a time-boxed session. Favor simple, readable c
 
 - Python 3.14, type hints everywhere, dataclasses/pydantic for data
 - Small functions; explicit error handling, no bare `except`
+- Async wherever it fits: I/O and service-level APIs are `async def` (aiohttp, `AsyncOpenAI`);
+  blocking file or CPU work goes through `asyncio.to_thread`; pure helpers (validation, formatting) stay sync.
+  Tests may be `async def` (run by the hook in `tests/conftest.py`).
+- Settings come from the environment through `pydantic-settings` (`config.py`), never hand-rolled parsing
 - No leading underscore on ordinary functions (module-level helpers, test helpers):
   name them `format_links`, not `_format_links`. A leading `_` reads as
   protected/private; use it only for class internals that callers must not touch.
