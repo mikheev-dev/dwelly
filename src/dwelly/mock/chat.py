@@ -1,10 +1,10 @@
-import os
-
 """Small deterministic transcripts for the example mailbox."""
 
 import asyncio
 import json
 import logging
+import os
+import re
 import secrets
 
 import aiohttp
@@ -27,22 +27,31 @@ def failure(status: int, code: str) -> web.Response:
 
 def classify(data: Record) -> Record:
     m = data["mail"]
-    text = m["text"].lower()
-    topics = [
-        name
-        for name, words in {
-            "flood": ["flood", "water through"],
-            "pet": ["cat", "pet"],
-            "dispute": ["dispute"],
-            "lock": ["lock", "keyline"],
-            "statement": ["statement"],
-            "reference": ["reference"],
-        }.items()
-        if any(x in text for x in words)
-    ]
+    # First matching fixture wins within one sentence. A dispute mentioning
+    # a statement is still one request.
+    terms = {
+        "flood": r"flood|water through",
+        "dispute": r"disput",
+        "pet": r"\b(cat|pet)\b",
+        "lock": r"lock|keyline",
+        "statement": r"statement",
+        "reference": r"reference",
+    }
+    topics = {}
+    for sentence in re.split(r"(?<=[.!?])\s+", m["text"]):
+        topic = next(
+            (
+                k
+                for k, pattern in terms.items()
+                if re.search(pattern, sentence, re.IGNORECASE)
+            ),
+            None,
+        )
+        if topic:
+            topics.setdefault(topic, sentence)
     candidates = data["candidates"]
     if not topics:
-        topics = [candidates[0]["topic"] if candidates else "other"]
+        topics = {candidates[0]["topic"] if candidates else "other": m["text"]}
     issues = []
     for topic in topics:
         match = next((c["id"] for c in candidates if c["topic"] == topic), 0)
@@ -52,7 +61,7 @@ def classify(data: Record) -> Record:
                 "topic": topic,
                 "case_id": match,
                 "urgency": urgency,
-                "excerpt": m["text"],
+                "excerpt": m["text"] if len(topics) == 1 else topics[topic],
                 "review": topic in ("dispute", "other"),
             }
         )
@@ -94,7 +103,15 @@ def scripted(body: Record) -> Record:
     if looked and messages[-1]["tool_call_id"] != messages[-2]["tool_calls"][0]["id"]:
         raise ValueError("tool id")
     name = choose(data, looked)
-    args = {"reason": "Scripted " + name, "source": data["history"][-1]["id"]}
+    reasons = {
+        "resolve": "Final update delivered. No outstanding requests.",
+        "wait_for": "Awaiting an answer to the latest agency request.",
+        "hand_over": "Staff need to review this request and choose a response.",
+    }
+    args = {
+        "reason": reasons.get(name, name.replace("_", " ")),
+        "source": data["history"][-1]["id"],
+    }
     return {
         "role": "assistant",
         "content": None,
@@ -139,6 +156,11 @@ class Chat:
         assert self.provider
         key, budget = self.provider
         model = self.mapping[body["model"]]
+        if any(
+            not isinstance(tool, dict) or tool.get("type") != "function"
+            for tool in body.get("tools", [])
+        ):
+            return failure(400, "only_function_tools")
         if not budget.reserve(call, model):
             return failure(429, "budget_exhausted")
         try:

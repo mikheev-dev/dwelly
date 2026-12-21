@@ -32,3 +32,30 @@ def test_api() -> None:
             assert s.db.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 3
 
     asyncio.run(run())
+
+
+def test_wrong_mailbox() -> None:
+    import pytest
+
+    from dwelly.mock.mailbox import Inbound, Mailbox
+    from dwelly.models import Message
+
+    async def run() -> None:
+        async with (
+            TestServer(application("mail", "control")) as server,
+            aiohttp.ClientSession() as session,
+        ):
+            s = Store(":memory:", "demo")
+            s.ingest(
+                [
+                    Message.model_validate(
+                        Mailbox().append(Inbound.model_validate(MAIL))
+                    )
+                ],
+                "p1",
+            )
+            api = API(session, str(server.make_url("/")), "mail", s, *MODELS)
+            with pytest.raises(RuntimeError, match="Mailbox changed"):
+                await api.verify()
+
+    asyncio.run(run())

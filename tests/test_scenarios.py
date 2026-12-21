@@ -9,6 +9,8 @@ from tests.test_agent import sample
 def journey(topic: str) -> Case:
     c = sample()
     c.topic = topic
+    if topic == "pet":
+        c.history[0].text = "may I keep a cat?"
     c.history[0].role = "tenant"
     c.property_id = "prop_31_orchard_2"
     c.address = "Flat 2"

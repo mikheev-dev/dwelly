@@ -25,7 +25,7 @@ services:
       API_KEY: local-mail
       WEBHOOK_URL: http://agent:8091/webhooks/mail
       LISTEN_HOST: 0.0.0.0
-      DWELLY_DB: /data/${DWELLY_RUN:-demo}.sqlite
+      DWELLY_DB: /data/${DWELLY_RUN:-local}.sqlite
       TRIAGE_MODEL: anthropic/claude-haiku-5.5
       CASE_MODEL: anthropic/claude-sonnet-5.5
     ports:

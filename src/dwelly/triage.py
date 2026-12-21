@@ -101,20 +101,20 @@ def attach(c: Case, m: Message, issue: Issue, role: str) -> None:
             email=m.sender.email,
             thread=m.thread_id,
             date=m.date,
-            text=issue.excerpt,
+            text=m.text if role in ("landlord", "contractor") else issue.excerpt,
             role=role,
             parent=m.in_reply_to,
         )
     )
-    c.history.sort(key=lambda e: e.date)
     c.turns = 0
     c.instruction = ""
-    text = m.subject + " " + issue.excerpt
+    text = m.subject + " " + m.text
     priority = urgency(text, m.date, issue.urgency)
     c.urgency = min((priority, c.urgency), key=RANK.index)
-    due = deadline(m.date, c.urgency)
-    if due and (not c.deadline or due < c.deadline):
-        c.deadline = due
+    if role == "tenant" or not c.history[:-1]:
+        c.unanswered_since = min(c.unanswered_since or m.date, m.date)
+    if c.unanswered_since:
+        c.deadline = deadline(c.unanswered_since, c.urgency)
     if c.status != "needs_operator":
         c.status = "open"
         c.ready = True
@@ -152,8 +152,17 @@ def apply(
             if match and not contact and m.sender.email != match.history[0].email:
                 match = None
                 issue.review = True
-            if issue.review and not match or error:
-                for possible in choices:
+            if (
+                match
+                and contact.get("role") == "contractor"
+                and not any(
+                    h.email == m.sender.email and h.thread == m.thread_id
+                    for h in match.history
+                )
+            ):
+                issue.review = True
+            if (issue.review and not match and same) or error:
+                for possible in choices if error else same:
                     possible.pause(f"Check possible link to {m.id} before resuming")
                     store.save(possible)
             limit = prop.get("approval_limit", {})
@@ -166,6 +175,7 @@ def apply(
             if any(h.id == m.id for h in c.history):
                 continue
             attach(c, m, issue, contact.get("role", "unknown"))
+            store.order_history(c)
             if error:
                 c.pause(error)
             store.save(c)

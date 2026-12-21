@@ -55,6 +55,16 @@ class API:
             raise RuntimeError(f"{path} transport failure") from None
 
     async def verify(self) -> None:
+        previous = self.store.mail()
+        if previous:
+            page = await self.page("")
+            if (
+                not page["messages"]
+                or Message.model_validate(page["messages"][0]) != previous[0]
+            ):
+                raise RuntimeError(
+                    "Mailbox changed. Choose a fresh DWELLY_DB before resuming."
+                )
         result = await self.request("GET", "/v1/models")
         if result:
             allowed = {

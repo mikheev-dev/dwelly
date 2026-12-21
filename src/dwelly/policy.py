@@ -73,9 +73,12 @@ def quote(case: Case) -> tuple[Entry, Decimal]:
     prices = re.findall(r"£\s*(\d+(?:\.\d{1,2})?)(?![\d.,]\d)", m.text)
     if (
         len(prices) != 1
+        or m.text.count("£") != 1
+        or ">" in m.text
+        or "\nOn " in m.text
         or not re.search("total|all.in|including", m.text, re.IGNORECASE)
         or re.search(
-            r"estimate|plus|\+|excl|approx|extra|cancel|cannot|unable|decline",
+            r"subject to|not available|per hour|estimate|plus|\+|excl|approx|extra|cancel|cannot|unable|decline",
             m.text,
             re.IGNORECASE,
         )
@@ -88,7 +91,11 @@ def quote(case: Case) -> tuple[Entry, Decimal]:
 
 
 def approved(case: Case, m: Entry, amount: Decimal) -> bool:
-    if case.limit and not needs_approval(amount, Decimal(case.limit), "GBP"):
+    if not case.limit:
+        raise Blocked("Confirm spend limit")
+    if not case.sent("request_approval") and not needs_approval(
+        amount, Decimal(case.limit), "GBP"
+    ):
         return True
     consent = response(case, "landlord", "request_approval")
     request = case.sent("request_approval")
@@ -116,6 +123,18 @@ def lock_mail(c: Case, name: str, contacts: list[Record]) -> Record:
             first,
             "I’m sorry the front door won’t lock. When can you let a locksmith in today?",
         )
+    if name in ("request_quote", "authorize") and c.sent("ask_access"):
+        tenant = c.latest("tenant")
+        if (
+            not tenant
+            or tenant.email != first.email
+            or re.search(
+                r"cannot|can.t|cancel|not available|don.t|no longer",
+                tenant.text,
+                re.IGNORECASE,
+            )
+        ):
+            raise Blocked("Access changed, verify before booking")
     if name == "request_quote":
         access = c.latest("tenant")
         if not access or not re.search(r"\b\d{1,2}:\d{2}", access.text):
@@ -202,6 +221,8 @@ def render(case: Case, name: str, contacts: list[Record]) -> Record:
         raise Blocked("Check recipient and property")
     if case.topic == "lock":
         return lock_mail(case, name, contacts)
+    if case.topic == "pet" and not re.search(r"\bcat\b", first.text, re.IGNORECASE):
+        raise Blocked("Confirm pet type")
     if case.topic == "pet" and name == "ask_owner":
         return {
             "to": [owner(case, contacts)],

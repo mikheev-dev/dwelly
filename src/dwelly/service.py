@@ -60,6 +60,7 @@ async def serve() -> None:
                 connected = await listener.subscribe(api, url)
             except RuntimeError:
                 connected = False
+            reader.callback = connected
             log.info("Callback ready=%s, polling enabled", connected)
             while not stopped.is_set():
                 listener.wake.clear()

@@ -4,12 +4,14 @@ import sys
 from pathlib import Path
 
 import aiohttp
+import pytest
 from aiohttp.test_utils import unused_port
 
 from .driver import Driver
 
 
-def test_journey(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scenario", ["timed", "lost-receipt", "corrected"])
+def test_journey(tmp_path: Path, scenario: str) -> None:
     async def run() -> None:
         ports = set()
         while len(ports) < 3:
@@ -23,7 +25,7 @@ def test_journey(tmp_path: Path) -> None:
             "MOCK_WEBHOOK_URL": callback,
             "MOCK_API_KEY": "local-mail",
             "MOCK_CONTROL_KEY": "local-control",
-            "MOCK_SCENARIO": "timed",
+            "MOCK_SCENARIO": scenario,
         }
         agent_env = {
             "PATH": os.environ["PATH"],
@@ -61,7 +63,12 @@ def test_journey(tmp_path: Path) -> None:
 
                 await d.until(ready, "mock")
                 await launch("dwelly", agent_env)
-                await d.lock(restart)
+                if scenario == "timed":
+                    await d.lock(restart)
+                elif scenario == "lost-receipt":
+                    await d.mixed(restart)
+                else:
+                    await d.corrected()
         finally:
             for proc in reversed(children):
                 if proc.returncode is None:

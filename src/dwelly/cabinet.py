@@ -4,6 +4,7 @@ from html import escape
 
 from aiohttp import web
 
+from .delivery import Delivery
 from .mailbox import Reader
 from .policy import urgency
 
@@ -32,6 +33,7 @@ def page(title: str, content: str, refresh: bool = False) -> web.Response:
 
 def cabinet(reader: Reader) -> web.Application:
     store = reader.store
+    delivery = Delivery(reader)
     token = secrets.token_urlsafe()
     app = web.Application()
 
@@ -44,7 +46,7 @@ def cabinet(reader: Reader) -> web.Application:
                 c.status != "needs_operator",
             ),
         )
-        body = f"<small>Mailbox {escape(reader.health)} · Latest simulated date {escape(store.meta('now'))} · <a href='/usage'>Model calls</a></small>"
+        body = f"<small>Mailbox {escape(reader.health)} · Callback {'registered' if reader.callback else 'unavailable'} · Latest simulated date {escape(store.meta('now'))} · <a href='/usage'>Model calls</a></small>"
         for m in store.mail(True):
             body += f"<section><strong>{urgency(m.text, m.date)} · Pending classification</strong><pre>{escape(m.text)}</pre></section>"
         for c in cases:
@@ -64,9 +66,18 @@ def cabinet(reader: Reader) -> web.Application:
         if c.hold:
             body += f"""<form method="post" action="/cases/{c.id}/decision">
             <input type=hidden name="token" value="{token}"><input type=hidden name="revision" value="{c.revision}"><input type=hidden name="hold" value="{c.hold}">
-            <label>Exact non-binding reply to {escape(c.history[0].email)}<textarea rows="3" maxlength="800" name="instruction"></textarea></label>
+            """
+            if any(r["case_id"] == c.id for r in store.uncertain()):
+                body += "<p>Verify the matching sent copy. If none matches, keep the hold.</p>"
+                for receipt in delivery.receipt_options(c.id):
+                    body += f'<button name="receipt" value="{escape(receipt.id)}">Confirm {escape(receipt.id)} · {escape(receipt.date.isoformat())}</button><pre>{escape(receipt.text)}</pre>'
+            else:
+                for option in store.link_options(c):
+                    body += f'<button name="link" value="{option.id}-{option.revision}">Attach to #{option.id} {escape(option.topic)} for review</button>'
+                body += f"""<label>Exact non-binding reply to {escape(c.history[0].email)}<textarea rows="3" maxlength="800" name="instruction"></textarea></label>
             <p>Leave blank to retry. Check the recipient and evidence before returning.</p>
-            <button>Return to agent</button></form>"""
+            <button>Return to agent</button>"""
+            body += "</form>"
         for m in reversed(c.history):
             body += f"<section><b>{escape(m.action or m.role)} · {escape(m.email)}</b><pre>{escape(m.text)}</pre><small>{m.date.isoformat()} · {escape(m.thread)} / {escape(m.id)}</small></section>"
         body += "<h2>Decision log</h2>"
@@ -74,6 +85,10 @@ def cabinet(reader: Reader) -> web.Application:
             "SELECT kind,detail FROM events WHERE case_id=?", (c.id,)
         ):
             body += f"<p>{escape(r[0])} · {escape(r[1])}</p>"
+        body += "<h2>Case model calls</h2>"
+        for r in store.db.execute("SELECT id,body FROM usage WHERE case_id=?", (c.id,)):
+            info = json.loads(r[1])
+            body += f"<p>{escape(r[0])} · {escape(info['model'])} · {info['ms']} ms · {escape(', '.join(info.get('tools', [])) or info['status'])}</p>"
         return page(f"#{c.id} {c.topic}", body)
 
     async def decide(request: web.Request) -> web.Response:
@@ -85,7 +100,15 @@ def cabinet(reader: Reader) -> web.Application:
         if len(text) > 800:
             raise web.HTTPBadRequest()
         try:
-            store.decide(cid, int(str(form["revision"])), str(form["hold"]), text)
+            rev, hold = int(str(form["revision"])), str(form["hold"])
+            if "receipt" in form:
+                delivery.select_receipt(cid, rev, hold, str(form["receipt"]))
+            elif "link" in form:
+                target, target_rev = str(form["link"]).split("-")
+                store.link(cid, rev, hold, int(target), int(target_rev))
+                cid = int(target)
+            else:
+                store.decide(cid, rev, hold, text)
         except KeyError, ValueError:
             raise web.HTTPConflict(
                 text="Case changed or delivery unresolved. Reload and inspect evidence."
@@ -101,6 +124,16 @@ def cabinet(reader: Reader) -> web.Application:
         return web.json_response(
             {
                 "calls": rows,
+                "count": len(rows),
+                "unknown_usage": sum(not r.get("usage") for r in rows),
+                "cached_input": sum(
+                    ((r.get("usage") or {}).get("prompt_tokens_details") or {}).get(
+                        "cached_tokens", 0
+                    )
+                    or 0
+                    for r in rows
+                ),
+                "cost": "Use proxy pricing and call IDs. For local Claude see /_mock/usage.",
                 "input": sum(
                     (r.get("usage") or {}).get("prompt_tokens", 0) for r in rows
                 ),

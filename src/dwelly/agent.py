@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from typing import Protocol
 
 from .models import Case, Record
@@ -42,7 +43,9 @@ class CaseAgent:
             ]
         }
 
-    async def run(self, case: Case) -> Action:
+    async def run(
+        self, case: Case, current: Callable[[], bool] | None = None
+    ) -> Action:
         if case.instruction:
             return Action(
                 name="staff_reply",
@@ -56,6 +59,8 @@ class CaseAgent:
         seen = set()
         async with asyncio.timeout(110):
             for turn in range(6):
+                if current and not current():
+                    raise ValueError("Case changed")
                 reply = await self.api.chat(
                     "case",
                     {
@@ -65,6 +70,8 @@ class CaseAgent:
                     },
                     case.id,
                 )
+                if current and not current():
+                    raise ValueError("Case changed")
                 try:
                     action = parse(reply, case)
                 except ValueError, TypeError, KeyError, IndexError:

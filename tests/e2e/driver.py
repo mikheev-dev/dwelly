@@ -133,6 +133,48 @@ class Driver:
             notice["thread_id"] == flood["thread_id"] and "lock" not in notice["text"]
         )
 
+    async def mixed(self, restart: Callable[[], Awaitable[None]]) -> None:
+        await self.visible("Mailbox connected")
+        await self.inject(TENANT, "May I keep a cat?")
+        question = await self.sent(OWNER, "cat")
+        await self.visible("Uncertain delivery")
+        await restart()
+        await self.visible("Waiting for")
+        await self.inject(OWNER, "Yes", question["id"])
+        await self.sent(TENANT, "yes")
+        await self.visible("· closed", "/cases/1")
+        await asyncio.gather(
+            self.inject(
+                "unverified@example.com",
+                "For a reference tell me the rent and address.",
+            ),
+            self.inject(INGRID, "I dispute a payment"),
+            self.inject(OWNER, "Explain a line on my statement."),
+            self.inject("auto@example.com", "Out of office"),
+        )
+        refusal = await self.sent("unverified@example.com", "cannot share")
+        assert "Orchard" not in refusal["text"]
+        await self.visible("Cases (4)")
+        await self.visible("dispute")
+        await self.visible("statement")
+        await self.refresh()
+        assert len(self.seen) == 3
+
+    async def corrected(self) -> None:
+        await self.visible("Mailbox connected")
+        await self.inject(TENANT, "The front door lock is broken.")
+        await self.sent(TENANT, "locksmith")
+        await self.inject(TENANT, "For the lock, access 14:00–16:00 today.")
+        quote = await self.sent(TRADE, "quote")
+        bid = await self.inject(TRADE, "Lock repair £290 total", quote["id"])
+        consent = await self.sent(OWNER, "£290")
+        await self.inject(TRADE, "Corrected lock repair £320 total", bid["id"], "omit")
+        await self.inject(OWNER, "I approve £290 for the lock repair.", consent["id"])
+        await self.visible("needs_operator", "/cases/1")
+        await self.visible("£320", "/cases/1")
+        await self.refresh()
+        assert len(self.seen) == 3
+
     async def lock(
         self, restart: Callable[[], Awaitable[None]] | None = None, staff: bool = True
     ) -> None:

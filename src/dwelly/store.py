@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 
 from .models import Case, Message, Record
-from .policy import RANK
+from .policy import HOURS, RANK, deadline
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
@@ -30,6 +30,13 @@ class Store:
             raise ValueError("Use a fresh database for a different mailbox")
         with self.db:
             self.set_meta("identity", identity)
+            policy = json.dumps(HOURS, sort_keys=True)
+            if self.meta("windows") != policy:
+                for c in self.cases():
+                    if c.status != "closed" and c.unanswered_since:
+                        c.deadline = deadline(c.unanswered_since, c.urgency)
+                        self.save(c)
+                self.set_meta("windows", policy)
 
     def meta(self, key: str) -> str:
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -111,16 +118,74 @@ class Store:
             "SELECT * FROM attempts WHERE receipt IS NULL"
         ).fetchall()
 
+    def order_history(self, c: Case) -> None:
+        positions = {
+            r["id"]: r["rowid"]
+            for r in self.db.execute("SELECT id,rowid FROM messages")
+        }
+        c.history.sort(key=lambda h: (h.date, positions.get(h.id, len(positions) + 1)))
+
+    def check_hold(self, cid: int, rev: int, hold: str) -> Case:
+        c = self.get(cid)
+        if c.status != "needs_operator" or c.revision != rev or hold != c.hold:
+            raise ValueError("Stale hold")
+        return c
+
+    def link_options(self, c: Case) -> list[Case]:
+        if not c.hold or len(c.history) != 1 or c.history[0].role == "unknown":
+            return []
+        m = c.history[0]
+        return [
+            other
+            for other in self.cases()
+            if other.id != c.id
+            and other.hold
+            and (c.topic == "unassigned" or other.topic == c.topic)
+            and m.date >= other.history[0].date
+            and not (
+                other.property_id
+                and c.property_id
+                and other.property_id != c.property_id
+            )
+            and any(h.email == m.email for h in other.history)
+            and all(h.id != m.id for h in other.history)
+        ]
+
+    def link(self, cid: int, rev: int, hold: str, target: int, target_rev: int) -> None:
+        with self.db:
+            c = self.check_hold(cid, rev, hold)
+            candidate = next(
+                (
+                    x
+                    for x in self.link_options(c)
+                    if x.id == target and x.revision == target_rev
+                ),
+                None,
+            )
+            if not candidate or any(
+                r["case_id"] in (cid, target) for r in self.uncertain()
+            ):
+                raise ValueError("Invalid link")
+            candidate.history.append(c.history[0])
+            self.order_history(candidate)
+            candidate.urgency = min((candidate.urgency, c.urgency), key=RANK.index)
+            candidate.reason = (
+                f"Linked {c.history[0].id}. Review new evidence before returning."
+            )
+            c.status = "closed"
+            c.ready = False
+            c.hold = ""
+            c.reason = f"Assigned to case {target}"
+            self.event(target, "operator", candidate.reason)
+            self.event(cid, "operator", c.reason)
+            self.save(c)
+            self.save(candidate)
+
     def decide(self, cid: int, rev: int, hold: str, instruction: str) -> None:
         with self.db:
-            c = self.get(cid)
-            if (
-                c.status != "needs_operator"
-                or c.revision != rev
-                or hold != c.hold
-                or any(r["case_id"] == cid for r in self.uncertain())
-            ):
-                raise ValueError("Stale or uncertain")
+            c = self.check_hold(cid, rev, hold)
+            if any(r["case_id"] == cid for r in self.uncertain()):
+                raise ValueError("Uncertain delivery")
             c.status = "open"
             c.hold = ""
             c.instruction = instruction

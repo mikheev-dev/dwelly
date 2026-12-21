@@ -49,3 +49,24 @@ def test_script() -> None:
                 )
 
     asyncio.run(run())
+
+
+def test_distinct_issues() -> None:
+    from dwelly.mock.chat import classify
+
+    single = classify(
+        {
+            "mail": {
+                "text": "I dispute a payment on my latest statement. Can you check the charge?"
+            },
+            "candidates": [],
+        }
+    )
+    assert [i["topic"] for i in single["issues"]] == ["dispute"]
+    mixed = classify(
+        {"mail": {"text": "The lock is broken. May I keep a cat?"}, "candidates": []}
+    )
+    assert {i["topic"]: i["excerpt"] for i in mixed["issues"]} == {
+        "lock": "The lock is broken.",
+        "pet": "May I keep a cat?",
+    }

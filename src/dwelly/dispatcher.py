@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 from .agent import CaseAgent
 from .mailbox import Reader
@@ -53,7 +54,9 @@ class Dispatcher:
         try:
             if c.turns >= 6:
                 raise ValueError("Continuation limit")
-            action = await self.agent.run(c)
+            action = await self.agent.run(
+                c, lambda: self.store.get(c.id).revision == c.revision
+            )
             if self.store.get(c.id).revision != c.revision:
                 return
             with self.store.db:
@@ -83,9 +86,16 @@ class Dispatcher:
                 )
                 with self.store.db:
                     self.store.save(c)
-        finally:
-            self.running.pop(c.id, None)
-            self.changed.set()
+
+    def finished(self, c: Case, task: asyncio.Task[None]) -> None:
+        self.running.pop(c.id, None)
+        if not task.cancelled() and (exc := task.exception()):
+            log.error("Case %s failed with %s", c.id, type(exc).__name__)
+            if self.store.get(c.id).revision == c.revision:
+                c.pause("Internal error. Check service logs before retrying.")
+                with self.store.db:
+                    self.store.save(c)
+        self.changed.set()
 
     def schedule(self) -> None:
         blocked = {r["case_id"] for r in self.store.uncertain()}
@@ -107,7 +117,9 @@ class Dispatcher:
                 >= 3
             ):
                 continue
-            self.running[c.id] = asyncio.create_task(self.work(c))
+            task = asyncio.create_task(self.work(c))
+            self.running[c.id] = task
+            task.add_done_callback(partial(self.finished, c))
 
     async def run(self) -> None:
         try:

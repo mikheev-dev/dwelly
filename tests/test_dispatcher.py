@@ -39,3 +39,20 @@ def test_slots() -> None:
         assert deliver.await_count == 3
 
     asyncio.run(run())
+
+
+def test_unexpected_error_holds_work() -> None:
+    async def run() -> None:
+        s = Store(":memory:", "demo")
+        api = AsyncMock()
+        api.chat.side_effect = AssertionError("unexpected")
+        d = Dispatcher(Reader(s, api), AsyncMock())
+        with s.db:
+            s.save(sample())
+        d.schedule()
+        await d.changed.wait()
+        d.schedule()
+        assert s.get(1).hold and not d.running
+        api.chat.assert_awaited_once()
+
+    asyncio.run(run())

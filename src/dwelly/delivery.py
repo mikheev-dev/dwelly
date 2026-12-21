@@ -79,14 +79,29 @@ class Delivery:
                 or name in ("notify", "refuse")
             ):
                 c.deadline = None
+                c.unanswered_since = None
             c.instruction = ""
             self.store.event(cid, "receipt", m.id)
             self.store.save(c)
 
+    def receipt_options(self, cid: int) -> list[Message]:
+        row = next((r for r in self.store.uncertain() if r["case_id"] == cid), None)
+        if not row:
+            return []
+        payload = json.loads(row["payload"])
+        return [m for m in self.store.mail() if matches(m, payload)]
+
+    def select_receipt(self, cid: int, rev: int, hold: str, mid: str) -> None:
+        self.store.check_hold(cid, rev, hold)
+        row = next((r for r in self.store.uncertain() if r["case_id"] == cid), None)
+        receipt = next((m for m in self.receipt_options(cid) if m.id == mid), None)
+        if not row or not receipt:
+            raise ValueError("Unverified receipt")
+        self.confirm(row["id"], cid, row["action"], receipt)
+
     def reconcile(self) -> None:
         for row in self.store.uncertain():
-            payload = json.loads(row["payload"])
-            found = [m for m in self.store.mail() if matches(m, payload)]
+            found = self.receipt_options(row["case_id"])
             if len(found) == 1:
                 self.confirm(row["id"], row["case_id"], row["action"], found[0])
             else:

@@ -19,6 +19,7 @@ class Reader:
         self.lock = asyncio.Lock()
         self.slots = asyncio.Semaphore(4)
         self.health = "starting"
+        self.callback = False
         self.changed = asyncio.Event()
         self.pending: dict[str, asyncio.Task[None]] = {}
 

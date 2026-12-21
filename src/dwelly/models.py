@@ -51,6 +51,7 @@ class Case(BaseModel):
     history: list[Entry] = Field(default_factory=list)
     urgency: Urgency = "routine"
     deadline: datetime | None = None
+    unanswered_since: datetime | None = None
     status: Literal["open", "needs_operator", "closed"] = "open"
     ready: bool = True
     reason: str = ""

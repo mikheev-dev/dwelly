@@ -36,3 +36,29 @@ def test_recovery() -> None:
     delivery.reconcile()
     assert len(store.get(1).history) == 2 and store.get(1).ready
     api.send.assert_awaited_once()
+
+
+def test_staff_selects_only_exact_receipt() -> None:
+    import pytest
+
+    c = sample()
+    c.pause("Uncertain delivery")
+    store = Store(":memory:", "demo")
+    payload = {"to": ["a@example.com"], "text": "Update ref 98"}
+    with store.db:
+        store.save(c)
+        store.db.execute(
+            "INSERT INTO attempts VALUES('ref',1,'ask_access',?,NULL)",
+            (json.dumps(payload),),
+        )
+    box = Mailbox()
+    for _i in range(2):
+        box.append(Outbound.model_validate(payload))
+    store.ingest([Message.model_validate(m) for m in box.messages.values()], "p2")
+    delivery = Delivery(Reader(store, AsyncMock()))
+    delivery.reconcile()
+    assert store.uncertain()
+    with pytest.raises(ValueError):
+        delivery.select_receipt(1, c.revision, c.hold, "fake")
+    delivery.select_receipt(1, c.revision, c.hold, "msg_1")
+    assert not store.uncertain() and store.get(1).history[-1].id == "msg_1"
