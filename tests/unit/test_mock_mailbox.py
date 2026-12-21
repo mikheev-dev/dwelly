@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,7 +28,7 @@ def make_mailbox() -> tuple[MockMailbox, FakeMonotonic]:
     fake = FakeMonotonic()
     scenario = load_scenario()
     clock = SimClock(START, 20, fake)
-    return MockMailbox(scenario.agency, scenario.contacts, clock), fake
+    return MockMailbox(scenario.agency, scenario.contacts, clock, run_token="t"), fake
 
 
 def send_req(**kwargs) -> SendMessage:
@@ -70,13 +71,13 @@ def test_clock_advance_rejects_non_positive(minutes: float) -> None:
 def test_send_creates_outbound_message_from_agency() -> None:
     box, _ = make_mailbox()
     message = box.send(send_req(subject="Hi"))
-    assert message.id == "msg_1" and message.thread_id == "thr_1"
+    assert message.id == "msg_t1" and message.thread_id == "thr_t1"
     assert message.direction == "outbound"
     assert message.from_.email == "office@northgatelets.example"
     assert message.to == [AISHA]
     assert message.cc == [] and message.subject == "Hi"
     assert message.date == format_time(START)
-    assert message.headers.message_id == "<msg_1@northgatelets.example>"
+    assert message.headers.message_id == "<msg_t1@northgatelets.example>"
     assert message.headers.in_reply_to is None and message.headers.references == []
 
 
@@ -160,34 +161,34 @@ def test_paging_over_five_messages_limit_two() -> None:
     box, _ = make_mailbox()
     fill(box)
     first = box.page(None, None, None, limit=2)
-    assert [m.id for m in first.messages] == ["msg_1", "msg_2"]
-    assert first.cursor == "cur_2" and first.next_cursor == "cur_2"
+    assert [m.id for m in first.messages] == ["msg_t1", "msg_t2"]
+    assert first.cursor == "cur_t_2" and first.next_cursor == "cur_t_2"
     second = box.page(first.next_cursor, None, None, limit=2)
-    assert [m.id for m in second.messages] == ["msg_3", "msg_4"]
-    assert second.next_cursor == "cur_4"
+    assert [m.id for m in second.messages] == ["msg_t3", "msg_t4"]
+    assert second.next_cursor == "cur_t_4"
     third = box.page(second.next_cursor, None, None, limit=2)
-    assert [m.id for m in third.messages] == ["msg_5"]
-    assert third.cursor == "cur_5" and third.next_cursor is None
+    assert [m.id for m in third.messages] == ["msg_t5"]
+    assert third.cursor == "cur_t_5" and third.next_cursor is None
 
 
 def test_reusing_last_cursor_returns_only_newer_mail() -> None:
     box, _ = make_mailbox()
     fill(box, 3)
     last = box.page(None, None, None)
-    assert last.cursor == "cur_3" and last.next_cursor is None
+    assert last.cursor == "cur_t_3" and last.next_cursor is None
     empty = box.page(last.cursor, None, None)
     assert (
-        empty.messages == [] and empty.cursor == "cur_3" and empty.next_cursor is None
+        empty.messages == [] and empty.cursor == "cur_t_3" and empty.next_cursor is None
     )
     box.receive(AISHA, "new", "t")
     newer = box.page(last.cursor, None, None)
-    assert [m.id for m in newer.messages] == ["msg_4"]
+    assert [m.id for m in newer.messages] == ["msg_t4"]
 
 
 def test_empty_mailbox_cursor() -> None:
     box, _ = make_mailbox()
     page = box.page(None, None, None)
-    assert page.messages == [] and page.cursor == "cur_0" and page.next_cursor is None
+    assert page.messages == [] and page.cursor == "cur_t_0" and page.next_cursor is None
 
 
 def test_direction_filter_with_cursor_rules() -> None:
@@ -197,13 +198,13 @@ def test_direction_filter_with_cursor_rules() -> None:
     box.receive(AISHA, "b", "t")
     box.send(send_req())
     inbound = box.page(None, None, "inbound", limit=1)
-    assert [m.id for m in inbound.messages] == ["msg_1"]
-    assert inbound.cursor == "cur_1" and inbound.next_cursor == "cur_1"
+    assert [m.id for m in inbound.messages] == ["msg_t1"]
+    assert inbound.cursor == "cur_t_1" and inbound.next_cursor == "cur_t_1"
     rest = box.page(inbound.next_cursor, None, "inbound", limit=5)
-    assert [m.id for m in rest.messages] == ["msg_3"]
-    assert rest.cursor == "cur_4" and rest.next_cursor is None
-    outbound_only = box.page("cur_4", None, "outbound")
-    assert outbound_only.messages == [] and outbound_only.cursor == "cur_4"
+    assert [m.id for m in rest.messages] == ["msg_t3"]
+    assert rest.cursor == "cur_t_4" and rest.next_cursor is None
+    outbound_only = box.page("cur_t_4", None, "outbound")
+    assert outbound_only.messages == [] and outbound_only.cursor == "cur_t_4"
 
 
 def test_since_filter() -> None:
@@ -214,10 +215,10 @@ def test_since_filter() -> None:
     since = datetime(2026, 4, 13, 9, 1, tzinfo=UTC)
     page = box.page(None, since, None)
     assert [m.subject for m in page.messages] == ["new"]
-    assert page.cursor == "cur_2"
+    assert page.cursor == "cur_t_2"
 
 
-@pytest.mark.parametrize("cursor", ["bogus", "cur_x", "cur_-1", "cur_99", "msg_1"])
+@pytest.mark.parametrize("cursor", ["bogus", "cur_x", "cur_-1", "cur_99", "msg_t1"])
 def test_bad_cursor_is_422(cursor: str) -> None:
     box, _ = make_mailbox()
     fill(box, 2)
@@ -274,3 +275,38 @@ def test_receive_without_subject_defaults_like_send() -> None:
     assert first.subject == ""
     parent = box.receive(AISHA, "Door", "x")
     assert box.receive(AISHA, None, "y", in_reply_to=parent.id).subject == "Re: Door"
+
+
+def test_default_run_tokens_differ_between_mailboxes() -> None:
+    scenario = load_scenario()
+    clock = SimClock(START, 20, FakeMonotonic())
+    first = MockMailbox(scenario.agency, scenario.contacts, clock)
+    second = MockMailbox(scenario.agency, scenario.contacts, clock)
+    a = first.receive(AISHA, "s", "t")
+    b = second.receive(AISHA, "s", "t")
+    assert a.id != b.id and a.thread_id != b.thread_id
+    assert re.fullmatch(r"msg_[a-z0-9]{6}1", a.id)
+    token = a.id.removeprefix("msg_")[:-1]
+    assert re.fullmatch(r"[a-z0-9]{6}", token)
+    assert second.page(None, None, None).cursor != first.page(None, None, None).cursor
+    empty = MockMailbox(scenario.agency, scenario.contacts, clock, run_token="zz")
+    assert empty.page(None, None, None).cursor == "cur_zz_0"
+
+
+def test_cursor_from_another_run_is_rejected() -> None:
+    scenario = load_scenario()
+    clock = SimClock(START, 20, FakeMonotonic())
+    a = MockMailbox(scenario.agency, scenario.contacts, clock, run_token="aaaaaa")
+    b = MockMailbox(scenario.agency, scenario.contacts, clock, run_token="bbbbbb")
+    a.receive(AISHA, "s", "t")
+    b.receive(AISHA, "s", "t")
+    cursor = a.page(None, None, None).cursor
+    with pytest.raises(MailboxError) as info:
+        b.page(cursor, None, None)
+    assert info.value.status == 422 and info.value.code == "validation_failed"
+
+
+def test_message_id_header_follows_id() -> None:
+    box, _ = make_mailbox()
+    message = box.receive(AISHA, "s", "t")
+    assert message.headers.message_id == "<msg_t1@northgatelets.example>"

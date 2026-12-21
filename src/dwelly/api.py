@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+import urllib.parse
 from types import TracebackType
 from typing import Any, Self
 
@@ -92,8 +93,8 @@ class MailboxApi:
             "direction": direction,
             "limit": limit,
         }
-        data = await self.request("GET", "/messages", params=params)
-        return self.parse("GET /messages", MessageList, data)
+        status, data = await self.request("GET", "/messages", params=params)
+        return self.parse("GET /messages", MessageList, data, status)
 
     async def list_messages(
         self, cursor: str | None = None
@@ -105,34 +106,45 @@ class MailboxApi:
             messages.extend(page.messages)
             if page.next_cursor is None:
                 return messages, page.cursor
+            if page.next_cursor == cursor:
+                logger.warning("api GET /messages -> cursor did not advance")
+                raise ApiError(
+                    "GET /messages",
+                    200,
+                    "bad_response",
+                    "next_cursor did not advance.",
+                )
             cursor = page.next_cursor
 
     async def get_message(self, message_id: str) -> Message:
         operation = "GET /messages/{id}"
-        data = await self.request("GET", f"/messages/{message_id}", operation)
-        return self.parse(operation, Message, data)
+        path = f"/messages/{urllib.parse.quote(message_id, safe='')}"
+        status, data = await self.request("GET", path, operation)
+        return self.parse(operation, Message, data, status)
 
     async def send(self, req: SendMessage) -> Message:
         body = req.model_dump(by_alias=True, exclude_none=True, mode="json")
-        data = await self.request("POST", "/messages", json_body=body)
-        return self.parse("POST /messages", Message, data)
+        status, data = await self.request("POST", "/messages", json_body=body)
+        return self.parse("POST /messages", Message, data, status)
 
     async def contacts(
         self, email: str | None = None, role: Role | None = None
     ) -> list[Contact]:
-        data = await self.request(
+        status, data = await self.request(
             "GET", "/contacts", params={"email": email, "role": role}
         )
-        return self.parse("GET /contacts", ContactList, data).contacts
+        return self.parse("GET /contacts", ContactList, data, status).contacts
 
-    def parse[T: BaseModel](self, operation: str, model: type[T], data: Any) -> T:
+    def parse[T: BaseModel](
+        self, operation: str, model: type[T], data: Any, status: int
+    ) -> T:
         try:
             return model.model_validate(data)
         except ValidationError:
             logger.warning("api %s -> bad_response", operation)
             raise ApiError(
                 operation,
-                200,
+                status,
                 "bad_response",
                 f"Response does not match {model.__name__}.",
                 json.dumps(data)[:BODY_LIMIT],
@@ -145,9 +157,12 @@ class MailboxApi:
         operation: str | None = None,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
-    ) -> Any:
-        """Send one request; return the decoded JSON body or raise `ApiError`."""
-        operation = operation or f"{method} {path}"
+    ) -> tuple[int, Any]:
+        """Send one request; return the status and decoded JSON body or raise `ApiError`.
+
+        `operation` is the path template for errors; logs show the real `path`."""
+        label = f"{method} {path}"
+        operation = operation or label
         if self.session is None:
             raise RuntimeError("MailboxApi must be used as an async context manager")
         query = {k: v for k, v in (params or {}).items() if v is not None}
@@ -164,15 +179,13 @@ class MailboxApi:
                 status = response.status
                 text = (await response.read()).decode("utf-8", errors="replace")
         except (aiohttp.ClientError, TimeoutError) as error:
-            logger.warning(
-                "api %s -> transport error: %s", operation, type(error).__name__
-            )
+            logger.warning("api %s -> transport error: %s", label, type(error).__name__)
             raise ApiError(
                 operation, None, "transport", type(error).__name__
             ) from error
         elapsed_ms = (time.perf_counter() - started) * 1000
-        logger.info("api %s -> %d in %.0fms", operation, status, elapsed_ms)
-        return self.decode(operation, status, text)
+        logger.info("api %s -> %d in %.0fms", label, status, elapsed_ms)
+        return status, self.decode(operation, status, text)
 
     def decode(self, operation: str, status: int, text: str) -> Any:
         try:

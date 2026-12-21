@@ -2,6 +2,8 @@
 
 import json
 import re
+import secrets
+import string
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -21,7 +23,8 @@ from dwelly.wire import (
 )
 
 DEFAULT_SCENARIO = Path(__file__).parent / "scenario.json"
-CURSOR_PATTERN = re.compile(r"cur_(\d+)")
+CURSOR_PATTERN = re.compile(r"cur_([a-z0-9]+)_(\d+)")
+TOKEN_ALPHABET = string.ascii_lowercase + string.digits
 REPLY_PREFIX = re.compile(r"re:", re.IGNORECASE)
 MAX_LIMIT = 100
 
@@ -70,8 +73,16 @@ class MailboxError(Exception):
 
 class MockMailbox:
     def __init__(
-        self, agency: Address, contacts: list[Contact], clock: SimClock
+        self,
+        agency: Address,
+        contacts: list[Contact],
+        clock: SimClock,
+        run_token: str | None = None,
     ) -> None:
+        # Ids and cursors carry the token, so ones from an earlier mock run never match.
+        self.run_token = run_token or "".join(
+            secrets.choice(TOKEN_ALPHABET) for _ in range(6)
+        )
         self.agency = agency
         self.contacts_list = contacts
         self.clock = clock
@@ -151,7 +162,7 @@ class MockMailbox:
             position = taken[-1]
         else:
             position = max(start, total)
-        new_cursor = f"cur_{position}"
+        new_cursor = f"cur_{self.run_token}_{position}"
         return MessageList(
             messages=[self.messages[p - 1] for p in taken],
             next_cursor=new_cursor if len(matching) > limit else None,
@@ -162,9 +173,13 @@ class MockMailbox:
         if cursor is None:
             return 0
         match = CURSOR_PATTERN.fullmatch(cursor)
-        if match is None or int(match.group(1)) > len(self.messages):
+        if (
+            match is None
+            or match.group(1) != self.run_token
+            or int(match.group(2)) > len(self.messages)
+        ):
             raise MailboxError(422, "validation_failed", "Invalid cursor.")
-        return int(match.group(1))
+        return int(match.group(2))
 
     @staticmethod
     def _matches(
@@ -193,7 +208,7 @@ class MockMailbox:
         parent = self.get(in_reply_to) if in_reply_to is not None else None
         if parent is None:
             self.thread_count += 1
-            thread_id = f"thr_{self.thread_count}"
+            thread_id = f"thr_{self.run_token}{self.thread_count}"
             references: list[str] = []
             parent_message_id = None
         else:
@@ -202,7 +217,7 @@ class MockMailbox:
             parent_message_id = parent.headers.message_id
         if subject is None:
             subject = self._default_subject(parent)
-        message_id = f"msg_{len(self.messages) + 1}"
+        message_id = f"msg_{self.run_token}{len(self.messages) + 1}"
         message = Message(
             id=message_id,
             thread_id=thread_id,

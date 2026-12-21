@@ -152,3 +152,110 @@ def test_request_is_logged_without_key(
     assert len(lines) == 1
     assert lines[0].startswith("api GET /messages -> 200 in ")
     assert "test-key" not in lines[0]
+
+
+def test_list_messages_follows_pages_past_the_max_page_size(
+    mock_app: web.Application,
+    mailbox: MockMailbox,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for number in range(120):
+        mailbox.receive(AISHA, f"S{number}", "text")
+
+    async def scenario(api: MailboxApi) -> None:
+        messages, cursor = await api.list_messages()
+        assert [m.subject for m in messages] == [f"S{n}" for n in range(120)]
+        again, cursor = await api.list_messages(cursor)
+        assert again == []
+        fresh = mailbox.receive(AISHA, "New", "text")
+        newer, _ = await api.list_messages(cursor)
+        assert [m.id for m in newer] == [fresh.id]
+
+    with caplog.at_level(logging.INFO, logger="dwelly.api"):
+        run(mock_app, scenario)
+    lines = [r.getMessage() for r in caplog.records if r.name == "dwelly.api"]
+    # 120 messages at the default page size of 50: three requests, then an empty poll, then one new.
+    assert len(lines) == 5
+
+
+def test_get_message_id_cannot_reach_another_route(
+    mock_app: web.Application, mailbox: MockMailbox
+) -> None:
+    real = mailbox.receive(AISHA, "S", "text")
+
+    async def scenario(api: MailboxApi) -> None:
+        for sneaky in (f"x/../{real.id}", "../contacts?role=tenant"):
+            with pytest.raises(ApiError) as caught:
+                await api.get_message(sneaky)
+            assert (caught.value.status, caught.value.code) == (404, "not_found")
+
+    run(mock_app, scenario)
+
+
+def test_list_messages_stops_when_cursor_makes_no_progress() -> None:
+    async def stuck(request: web.Request) -> web.Response:
+        return web.json_response({"messages": [], "next_cursor": "c1", "cursor": "c1"})
+
+    app = web.Application()
+    app.add_routes([web.get("/messages", stuck)])
+
+    async def scenario(api: MailboxApi) -> None:
+        with pytest.raises(ApiError) as caught:
+            await api.list_messages()
+        assert caught.value.code == "bad_response"
+        assert caught.value.operation == "GET /messages"
+
+    run(app, scenario)
+
+
+def test_bad_response_reports_real_status() -> None:
+    async def created(request: web.Request) -> web.Response:
+        return web.json_response({"id": "msg_x"}, status=201)
+
+    app = web.Application()
+    app.add_routes([web.post("/messages", created)])
+
+    async def scenario(api: MailboxApi) -> None:
+        with pytest.raises(ApiError) as caught:
+            await api.send(SendMessage(to=["a@example.com"], text="Hi"))
+        assert caught.value.code == "bad_response"
+        assert caught.value.status == 201
+        assert caught.value.operation == "POST /messages"
+
+    run(app, scenario)
+
+
+def test_slow_server_is_transport_error() -> None:
+    async def slow(request: web.Request) -> web.Response:
+        await asyncio.sleep(1)
+        return web.json_response({})
+
+    app = web.Application()
+    app.add_routes([web.get("/messages", slow)])
+
+    async def go() -> None:
+        async with (
+            TestServer(app) as server,
+            MailboxApi(str(server.make_url("")), "key", timeout_s=0.05) as api,
+        ):
+            with pytest.raises(ApiError) as caught:
+                await api.list_page()
+        assert caught.value.status is None
+        assert caught.value.code == "transport"
+
+    asyncio.run(go())
+
+
+def test_log_shows_real_path_but_error_keeps_template(
+    mock_app: web.Application, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario(api: MailboxApi) -> None:
+        with pytest.raises(ApiError) as caught:
+            await api.get_message("msg_x")
+        assert caught.value.operation == "GET /messages/{id}"
+
+    with caplog.at_level(logging.INFO, logger="dwelly.api"):
+        run(mock_app, scenario)
+    lines = [r.getMessage() for r in caplog.records if r.name == "dwelly.api"]
+    assert lines[0].startswith("api GET /messages/msg_x -> 404 in ")
+    assert all("test-key" not in line for line in lines)
