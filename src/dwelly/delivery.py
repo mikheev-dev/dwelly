@@ -4,7 +4,7 @@ import secrets
 from .mailbox import Reader
 from .models import Case, Entry, Message, Record
 from .policy import render
-from .tools import Action
+from .tools import WRITES, Action
 
 
 class Delivery:
@@ -13,10 +13,8 @@ class Delivery:
         self.store = reader.store
 
     async def send(self, c: Case, a: Action) -> None:
-        contacts = []
-        if a.name in ("request_quote", "request_approval", "ask_owner"):
-            role = "contractor" if a.name == "request_quote" else "landlord"
-            contacts = await self.reader.api.contacts(role=role)
+        role = WRITES[a.name].role
+        contacts = await self.reader.api.contacts(role=role) if role else []
         payload = render(c, a.name, contacts)
         await self.reader.sync()
         if self.store.get(c.id).revision != c.revision:
@@ -76,7 +74,7 @@ class Delivery:
                 recipient == c.history[0].email
                 and c.history[-2].action == ""
                 and c.history[-2].email == recipient
-                or name in ("notify", "refuse")
+                or WRITES[name].outcome == "final"
             ):
                 c.deadline = None
                 c.unanswered_since = None

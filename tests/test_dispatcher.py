@@ -56,3 +56,25 @@ def test_unexpected_error_holds_work() -> None:
         api.chat.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_sent_action_outcomes() -> None:
+    from dwelly.dispatcher import stop
+    from dwelly.tools import WRITES, Action
+
+    for name in WRITES:
+        c = sample()
+        c.history[-1].action = name
+        final = name in ("notify", "refuse")
+        stop(
+            c,
+            Action(
+                name="resolve" if final else "wait_for", source="m", reason="Evidence"
+            ),
+        )
+        assert c.status == ("closed" if final else "open")
+        assert not c.ready
+        if name == "staff_reply":
+            assert "staff follow-up" in c.reason
+        elif not final:
+            assert c.history[0].email in c.reason

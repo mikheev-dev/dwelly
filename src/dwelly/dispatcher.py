@@ -16,22 +16,18 @@ def stop(case: Case, action: Action) -> None:
     case.ready = False
     case.reason = action.reason
     last = case.history[-1]
-    if last.action == "staff_reply" and action.name == "wait_for":
+    write = WRITES.get(last.action)
+    if write and write.outcome == "staff" and action.name == "wait_for":
         case.reason = f"Acknowledgement sent ({last.id}). Waiting for staff follow-up."
         return
     if action.name == "hand_over":
         case.pause(action.reason)
-    elif action.name == "wait_for" and last.action in {
-        "ask_access",
-        "request_quote",
-        "request_approval",
-        "authorize",
-        "ask_owner",
-    }:
+    elif action.name == "wait_for" and write and write.outcome == "reply":
         case.reason = f"Waiting for {last.email} ({last.id}) · {action.reason}"
     elif (
         action.name == "resolve"
-        and last.action in {"notify", "refuse"}
+        and write
+        and write.outcome == "final"
         and not case.deadline
     ):
         case.status = "closed"
