@@ -93,7 +93,7 @@ class MockMailbox:
     def receive(
         self,
         sender: Address,
-        subject: str,
+        subject: str | None,
         text: str,
         in_reply_to: str | None = None,
         to: list[Address] | None = None,

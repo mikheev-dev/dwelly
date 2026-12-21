@@ -1,0 +1,210 @@
+"""HTTP face of the mock mailbox: the spec's routes plus `/_mock/*` control routes."""
+
+import hmac
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiohttp import web
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+
+from dwelly.config import MockSettings
+from dwelly.log import log_context
+from dwelly.mock.mailbox import MailboxError, MockMailbox, SimClock
+from dwelly.wire import (
+    Address,
+    ContactList,
+    Direction,
+    ErrorDetail,
+    ErrorResponse,
+    Role,
+    SendMessage,
+    WireModel,
+    format_time,
+    parse_time,
+)
+
+logger = logging.getLogger(__name__)
+
+CONTROL_PREFIX = "/_mock/"
+DEFAULT_LIMIT = 50
+
+MESSAGE_ID = web.RequestKey("message_id", str)
+Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+class InboundBody(WireModel):
+    from_: Address = Field(alias="from")
+    subject: str | None = None
+    text: str
+    in_reply_to: str | None = None
+    to: list[Address] | None = None
+
+
+class AdvanceBody(WireModel):
+    minutes: float = Field(gt=0)
+
+
+def error_response(status: int, code: str, message: str) -> web.Response:
+    body = ErrorResponse(error=ErrorDetail(code=code, message=message))
+    return web.json_response(body.model_dump(mode="json"), status=status)
+
+
+def model_response(model: BaseModel, status: int = 200) -> web.Response:
+    return web.json_response(
+        model.model_dump(by_alias=True, mode="json"), status=status
+    )
+
+
+def invalid(message: str) -> MailboxError:
+    return MailboxError(422, "validation_failed", message)
+
+
+def describe_validation(error: ValidationError) -> str:
+    """Name the offending fields; never echo the values sent."""
+    fields = sorted(
+        {".".join(str(part) for part in e["loc"]) or "body" for e in error.errors()}
+    )
+    return f"Invalid fields: {', '.join(fields)}."
+
+
+async def read_body[T: BaseModel](request: web.Request, model: type[T]) -> T:
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError, UnicodeDecodeError:
+        raise invalid("Body must be valid JSON.") from None
+    try:
+        return model.model_validate(payload)
+    except ValidationError as error:
+        raise invalid(describe_validation(error)) from None
+
+
+def query_choice[T](request: web.Request, name: str, kind: Any) -> T | None:
+    value = request.query.get(name)
+    if value is None:
+        return None
+    try:
+        return TypeAdapter(kind).validate_python(value)
+    except ValidationError:
+        raise invalid(f"Invalid query parameter: {name}.") from None
+
+
+class MockServer:
+    """Request handlers and middleware over one mailbox."""
+
+    def __init__(
+        self, settings: MockSettings, mailbox: MockMailbox, clock: SimClock
+    ) -> None:
+        self.settings = settings
+        self.mailbox = mailbox
+        self.clock = clock
+
+    def build(self) -> web.Application:
+        app = web.Application(middlewares=[self.log_requests, self.guard])
+        app.add_routes(
+            [
+                web.get("/messages", self.list_messages),
+                web.post("/messages", self.send_message),
+                web.get("/messages/{id}", self.read_message),
+                web.get("/contacts", self.find_contacts),
+                web.post("/_mock/inbound", self.inbound),
+                web.post("/_mock/advance", self.advance),
+                web.get("/_mock/clock", self.read_clock),
+            ]
+        )
+        return app
+
+    @web.middleware
+    async def log_requests(
+        self, request: web.Request, handler: Handler
+    ) -> web.StreamResponse:
+        started = time.perf_counter()
+        status = 500
+        try:
+            response = await handler(request)
+            status = response.status
+            return response
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            ids = {"message_id": request[MESSAGE_ID]} if MESSAGE_ID in request else {}
+            with log_context(**ids):
+                logger.info(
+                    "mock %s %s -> %d in %.0fms",
+                    request.method,
+                    request.path,
+                    status,
+                    elapsed_ms,
+                )
+
+    @web.middleware
+    async def guard(self, request: web.Request, handler: Handler) -> web.StreamResponse:
+        """Check the bearer key and turn every failure into the spec's error shape."""
+        expected = (
+            self.settings.control_key
+            if request.path.startswith(CONTROL_PREFIX)
+            else self.settings.api_key
+        )
+        given = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(given, f"Bearer {expected}"):
+            return error_response(401, "unauthorized", "Missing or unknown API key.")
+        try:
+            return await handler(request)
+        except MailboxError as error:
+            return error_response(error.status, error.code, error.message)
+        except web.HTTPNotFound:
+            return error_response(404, "not_found", "No such route.")
+        except web.HTTPMethodNotAllowed:
+            return error_response(405, "method_not_allowed", "Method not allowed.")
+
+    async def list_messages(self, request: web.Request) -> web.Response:
+        since_text = request.query.get("since")
+        try:
+            since = parse_time(since_text) if since_text is not None else None
+        except ValueError:
+            raise invalid("Invalid query parameter: since.") from None
+        limit = query_choice(request, "limit", int)
+        page = self.mailbox.page(
+            request.query.get("cursor"),
+            since,
+            query_choice(request, "direction", Direction),
+            DEFAULT_LIMIT if limit is None else limit,
+        )
+        return model_response(page)
+
+    async def send_message(self, request: web.Request) -> web.Response:
+        message = self.mailbox.send(await read_body(request, SendMessage))
+        request[MESSAGE_ID] = message.id
+        return model_response(message, 201)
+
+    async def read_message(self, request: web.Request) -> web.Response:
+        request[MESSAGE_ID] = request.match_info["id"]
+        return model_response(self.mailbox.get(request.match_info["id"]))
+
+    async def find_contacts(self, request: web.Request) -> web.Response:
+        contacts = self.mailbox.contacts(
+            request.query.get("email"), query_choice(request, "role", Role)
+        )
+        return model_response(ContactList(contacts=contacts))
+
+    async def inbound(self, request: web.Request) -> web.Response:
+        body = await read_body(request, InboundBody)
+        message = self.mailbox.receive(
+            body.from_, body.subject, body.text, body.in_reply_to, body.to
+        )
+        request[MESSAGE_ID] = message.id
+        return model_response(message, 201)
+
+    async def advance(self, request: web.Request) -> web.Response:
+        self.clock.advance((await read_body(request, AdvanceBody)).minutes)
+        return await self.read_clock(request)
+
+    async def read_clock(self, request: web.Request) -> web.Response:
+        return web.json_response({"now": format_time(self.clock.now())})
+
+
+def create_app(
+    settings: MockSettings, mailbox: MockMailbox, clock: SimClock
+) -> web.Application:
+    return MockServer(settings, mailbox, clock).build()

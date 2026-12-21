@@ -266,3 +266,11 @@ def test_receive_fills_custom_recipient_names_from_contacts() -> None:
     )
     assert message.to[0].name == "Peter Lindqvist"
     assert message.to[1].name is None
+
+
+def test_receive_without_subject_defaults_like_send() -> None:
+    box, _ = make_mailbox()
+    first = box.receive(AISHA, None, "x")
+    assert first.subject == ""
+    parent = box.receive(AISHA, "Door", "x")
+    assert box.receive(AISHA, None, "y", in_reply_to=parent.id).subject == "Re: Door"
