@@ -1,0 +1,195 @@
+"""Thin client for the mailbox HTTP API (`openapi.json`); the only module that talks to it."""
+
+import json
+import logging
+import time
+from types import TracebackType
+from typing import Any, Self
+
+import aiohttp
+from pydantic import BaseModel, ValidationError
+
+from dwelly.wire import (
+    Contact,
+    ContactList,
+    Direction,
+    ErrorResponse,
+    Message,
+    MessageList,
+    Role,
+    SendMessage,
+)
+
+logger = logging.getLogger(__name__)
+
+BODY_LIMIT = 2000
+
+
+class ApiError(Exception):
+    """A failed API call. `status` is None for transport errors; `code` is the spec's
+    error code, or `transport` / `bad_response`. The API key is never part of it."""
+
+    def __init__(
+        self,
+        operation: str,
+        status: int | None,
+        code: str,
+        message: str,
+        body: str = "",
+    ) -> None:
+        super().__init__(operation, status, code, message)
+        self.operation = operation
+        self.status = status
+        self.code = code
+        self.message = message
+        self.body = body[:BODY_LIMIT]
+
+    def __str__(self) -> str:
+        return f"{self.operation} failed: status={self.status} code={self.code}: {self.message}"
+
+
+class MailboxApi:
+    """Async client; use as `async with MailboxApi(url, key) as api`."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        session: aiohttp.ClientSession | None = None,
+        timeout_s: float = 15,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.session = session
+        self.owns_session = session is None
+        self.timeout = aiohttp.ClientTimeout(total=timeout_s)
+
+    async def __aenter__(self) -> Self:
+        if self.session is None:
+            self.session = aiohttp.ClientSession()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self.owns_session and self.session is not None:
+            await self.session.close()
+            self.session = None
+
+    async def list_page(
+        self,
+        cursor: str | None = None,
+        since: str | None = None,
+        direction: Direction | None = None,
+        limit: int | None = None,
+    ) -> MessageList:
+        params = {
+            "cursor": cursor,
+            "since": since,
+            "direction": direction,
+            "limit": limit,
+        }
+        data = await self.request("GET", "/messages", params=params)
+        return self.parse("GET /messages", MessageList, data)
+
+    async def list_messages(
+        self, cursor: str | None = None
+    ) -> tuple[list[Message], str]:
+        """Follow `next_cursor` to the end; return all messages and the cursor for the next poll."""
+        messages: list[Message] = []
+        while True:
+            page = await self.list_page(cursor=cursor)
+            messages.extend(page.messages)
+            if page.next_cursor is None:
+                return messages, page.cursor
+            cursor = page.next_cursor
+
+    async def get_message(self, message_id: str) -> Message:
+        operation = "GET /messages/{id}"
+        data = await self.request("GET", f"/messages/{message_id}", operation)
+        return self.parse(operation, Message, data)
+
+    async def send(self, req: SendMessage) -> Message:
+        body = req.model_dump(by_alias=True, exclude_none=True, mode="json")
+        data = await self.request("POST", "/messages", json_body=body)
+        return self.parse("POST /messages", Message, data)
+
+    async def contacts(
+        self, email: str | None = None, role: Role | None = None
+    ) -> list[Contact]:
+        data = await self.request(
+            "GET", "/contacts", params={"email": email, "role": role}
+        )
+        return self.parse("GET /contacts", ContactList, data).contacts
+
+    def parse[T: BaseModel](self, operation: str, model: type[T], data: Any) -> T:
+        try:
+            return model.model_validate(data)
+        except ValidationError:
+            logger.warning("api %s -> bad_response", operation)
+            raise ApiError(
+                operation,
+                200,
+                "bad_response",
+                f"Response does not match {model.__name__}.",
+                json.dumps(data)[:BODY_LIMIT],
+            ) from None
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        operation: str | None = None,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        """Send one request; return the decoded JSON body or raise `ApiError`."""
+        operation = operation or f"{method} {path}"
+        if self.session is None:
+            raise RuntimeError("MailboxApi must be used as an async context manager")
+        query = {k: v for k, v in (params or {}).items() if v is not None}
+        started = time.perf_counter()
+        try:
+            async with self.session.request(
+                method,
+                self.base_url + path,
+                params=query,
+                json=json_body,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=self.timeout,
+            ) as response:
+                status = response.status
+                text = (await response.read()).decode("utf-8", errors="replace")
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.warning(
+                "api %s -> transport error: %s", operation, type(error).__name__
+            )
+            raise ApiError(
+                operation, None, "transport", type(error).__name__
+            ) from error
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        logger.info("api %s -> %d in %.0fms", operation, status, elapsed_ms)
+        return self.decode(operation, status, text)
+
+    def decode(self, operation: str, status: int, text: str) -> Any:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning("api %s -> %d bad_response", operation, status)
+            raise ApiError(
+                operation, status, "bad_response", "Body is not valid JSON.", text
+            ) from None
+        if status < 400:
+            return data
+        try:
+            detail = ErrorResponse.model_validate(data).error
+        except ValidationError:
+            logger.warning("api %s -> %d bad_response", operation, status)
+            raise ApiError(
+                operation, status, "bad_response", "Unrecognised error body.", text
+            ) from None
+        logger.warning("api %s -> %d %s", operation, status, detail.code)
+        raise ApiError(operation, status, detail.code, detail.message, text)
