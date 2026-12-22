@@ -94,8 +94,8 @@ async def test_unauthorized_stops_polling_with_one_error_line(
 
 
 async def has_stopped_polling(h: Harness) -> bool:
-    sync = h.service.sync if h.service else None
-    return sync is not None and sync.fatal is not None
+    poller = h.service.poller if h.service else None
+    return poller is not None and poller.fatal is not None
 
 
 async def test_database_errors_are_backed_off_not_fatal(
@@ -104,8 +104,8 @@ async def test_database_errors_are_backed_off_not_fatal(
     caplog.set_level(logging.WARNING)
     async with Harness.running(db) as h:
         await h.wait_until(lambda: sync_ready(h))
-        assert h.service is not None and h.service.sync is not None
-        store = h.service.sync.store
+        assert h.service is not None and h.service.poller is not None
+        store = h.service.poller.store
         real = store.insert_messages
         failures = [OSError("connection reset"), asyncpg.PostgresError("deadlock")]
 
@@ -143,7 +143,7 @@ async def logged(caplog: pytest.LogCaptureFixture, text: str) -> bool:
 
 
 async def sync_ready(h: Harness) -> bool:
-    return h.service is not None and h.service.sync is not None
+    return h.service is not None and h.service.poller is not None
 
 
 async def test_service_start_releases_claims_left_by_a_dead_process(

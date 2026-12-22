@@ -3507,7 +3507,7 @@
             "kind": "operator_decision",
             "text": "Ask Brookside Plumbing to attend today, the tenant is home.",
             "data": {
-              "kind": "instruction"
+              "kind": "approve"
             }
           }
         ],

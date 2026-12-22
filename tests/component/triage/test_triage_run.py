@@ -1,6 +1,7 @@
 """`Triage.run` with a fake model and a real `Store`."""
 
 import asyncio
+import logging
 from contextlib import suppress
 
 import asyncpg
@@ -286,6 +287,9 @@ async def test_a_hung_model_call_times_out_and_counts_as_a_failure(
 async def test_an_auto_reply_that_matches_no_case_is_noted_on_the_message(
     db: DbSchema, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(
+        logging.INFO
+    )  # an unmatched auto-reply is a triage line, not a warning
     async with db.store() as store:
         await store.insert_messages([build_message("m1", subject="Out of office")], "c")
         model = FakeModelClient({"triage": [TriageOutput(auto_reply=True, issues=[])]})

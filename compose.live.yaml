@@ -1,5 +1,9 @@
 # The interview setup: the agent against the live server, no mock.
-# Start with: docker compose -f compose.live.yaml up
+# Start with: docker compose -f compose.live.yaml up -d (instructions: docs/start.md, part B).
+# The tunnels are NOT part of this file. Two separate terminals:
+#   docker run --rm -it cloudflare/cloudflared:latest tunnel --url http://host.docker.internal:8091   (webhooks)
+#   docker run --rm -it cloudflare/cloudflared:latest tunnel --url http://host.docker.internal:8092   (cabinet)
+# Put `WEBHOOK_URL=<first https url>/webhooks/mail` in .env; give the second url to the interviewer.
 services:
   db:
     image: postgres:17
@@ -26,28 +30,20 @@ services:
       BASE_URL: ${BASE_URL:?set BASE_URL in .env}
       API_KEY: ${API_KEY:?set API_KEY in .env}
       DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
-      # `WEBHOOK_URL=<public url>/webhooks/mail` in .env wins. When it is empty the agent asks
-      # cloudflared for the quick tunnel's hostname (TUNNEL_METRICS_URL).
+      # `WEBHOOK_URL=<tunnel url>/webhooks/mail` in .env; empty means polling only.
       WEBHOOK_URL: ${WEBHOOK_URL:-}
-      TUNNEL_METRICS_URL: http://cloudflared:2000
+      TRIAGE_MODEL: ${TRIAGE_MODEL:-anthropic/claude-haiku-5.5}
+      CASE_MODEL: ${CASE_MODEL:-anthropic/claude-sonnet-5.5}
+      JUDGE_MODEL: ${JUDGE_MODEL:-anthropic/claude-haiku-5.5}
+    # The webhook route, for the webhook tunnel (`--url http://host.docker.internal:8091`).
+    ports:
+      - "127.0.0.1:8091:8091"
     volumes:
       - ./src:/app/src
       - ./.state:/app/.state
     depends_on:
       db:
         condition: service_healthy
-      cloudflared:
-        condition: service_started
-
-  # A quick tunnel (no account) from a public https URL to the agent's webhook route.
-  # The URL changes on every start of this container: see the runbook, or read it with
-  #   docker compose -f compose.live.yaml logs cloudflared | grep trycloudflare.com
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "--url", "http://agent:8091"]
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:2000:2000"
 
   # The operator cabinet (phase 6): talks only to Postgres; open http://127.0.0.1:8092
   cabinet:

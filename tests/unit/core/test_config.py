@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dwelly.core.config import ConfigError, MockSettings, Settings
+from dwelly.core.config import ApiSettings, ConfigError, MockSettings, Settings
 
 ENV_NAMES = (
     "BASE_URL",
@@ -13,8 +13,11 @@ ENV_NAMES = (
     "DATABASE_URL",
     "TRIAGE_MODEL",
     "CASE_MODEL",
+    "JUDGE_MODEL",
+    "WEBHOOK_URL",
     "DWELLY_STATE_DIR",
     "LOG_LEVEL",
+    "LOG_MAIL_BODY",
     "MOCK_HOST",
     "MOCK_PORT",
     "MOCK_API_KEY",
@@ -248,3 +251,26 @@ def test_judge_model_defaults_to_haiku_and_is_read_from_judge_model(
         JUDGE_MODEL="anthropic/claude-sonnet-5.5",
     )
     assert Settings.load().judge_model == "anthropic/claude-sonnet-5.5"
+
+
+# --- phase 8: `dwelly check` needs the server and the models, not the database ---------------
+
+
+def test_api_settings_need_no_database_and_share_the_agents_names(
+    env: pytest.MonkeyPatch,
+) -> None:
+    set_env(env, BASE_URL="http://x/", API_KEY="k", WEBHOOK_URL="")
+    api = ApiSettings.load()
+    assert api.base_url == "http://x"
+    assert api.webhook_url is None
+    assert api.triage_model == "anthropic/claude-haiku-5.5"
+    assert issubclass(Settings, ApiSettings)
+
+
+def test_log_mail_body_defaults_on_and_can_be_switched_off(
+    env: pytest.MonkeyPatch,
+) -> None:
+    set_env(env, BASE_URL="http://x", API_KEY="k", DATABASE_URL=DB_URL)
+    assert Settings.load().log_mail_body is True
+    env.setenv("LOG_MAIL_BODY", "false")
+    assert Settings.load().log_mail_body is False

@@ -1,7 +1,7 @@
 """The agent's memory: Postgres through an `asyncpg` pool (tables in `schema.sql`).
 
 Methods are short transactions. Rows come back as small dataclasses or wire models.
-`MailboxSync` writes mail; the `Dispatcher` claims cases through it and `CaseAgent` reads and writes them:
+`MailPoller` writes mail; the `Dispatcher` claims cases through it and `CaseAgent` reads and writes them:
 a run reads its case once (`load_run_snapshot`), then only what changed (`news_after`), and ends it with
 `end_run` / `hand_over`. Business rules about quotes and approvals live in `agent.spend`, not here.
 """
@@ -16,9 +16,18 @@ from typing import Any, Self
 
 import asyncpg
 
+from dwelly.core.log import event as log_event
+from dwelly.core.log import shorten
 from dwelly.mail.wire import Message, parse_time
 from dwelly.model.client import CallRecord
-from dwelly.policy import CHASE_AFTER, Mail, Urgency, case_deadline, more_urgent
+from dwelly.policy import (
+    CHASE_AFTER,
+    MAX_SILENCES,
+    Mail,
+    Urgency,
+    case_deadline,
+    more_urgent,
+)
 from dwelly.store.records import (
     CaseAction,
     CaseMail,
@@ -88,6 +97,33 @@ def strip_nul(value: Any) -> Any:
     if isinstance(value, dict):
         return {strip_nul(key): strip_nul(item) for key, item in value.items()}
     return value
+
+
+# A party joins once; a later mention only fills what is still unknown (the first answer stays).
+PARTY_SQL = (
+    "INSERT INTO case_parties (case_id, email, role, name, phone, property_id, address, "
+    "approval_limit) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+    "ON CONFLICT (case_id, email) DO UPDATE SET "
+    "role = COALESCE(case_parties.role, EXCLUDED.role), "
+    "name = COALESCE(case_parties.name, EXCLUDED.name), "
+    "phone = COALESCE(case_parties.phone, EXCLUDED.phone), "
+    "property_id = COALESCE(case_parties.property_id, EXCLUDED.property_id), "
+    "address = COALESCE(case_parties.address, EXCLUDED.address), "
+    "approval_limit = COALESCE(case_parties.approval_limit, EXCLUDED.approval_limit)"
+)
+
+
+def party_args(party: Party) -> tuple[str | None, ...]:
+    """The `PARTY_SQL` parameters after the case id."""
+    return (
+        party.email,
+        party.role,
+        party.name,
+        party.phone,
+        party.property_id,
+        party.address,
+        party.approval_limit,
+    )
 
 
 CASE_VIEW_SQL = """
@@ -419,9 +455,13 @@ class Store:
         `waiting_party` / `waiting_since` come from `wait_for`. Due when no email from the party
         arrived after `waiting_since` and `CHASE_AFTER[urgency]` hours have passed since the later
         of `waiting_since` and the last `no_reply` of this wait (so one event per interval).
-        Cases a person or a run has are skipped. `now` is simulated time. Returns the case ids.
+        Only an email linked to this case counts as an answer (the party may write about another case).
+        The `MAX_SILENCES`-th silence of one wait writes no event: the case goes to a person instead
+        (`hand_over`), and is not returned. Cases a person or a run has are skipped. `now` is
+        simulated time. Returns the case ids that need a run.
         """
         written: list[int] = []
+        give_up: list[tuple[int, str]] = []
         async with self.pool.acquire() as connection, connection.transaction():
             rows = await connection.fetch(
                 "SELECT id, urgency, waiting_party, waiting_since FROM cases "
@@ -431,21 +471,26 @@ class Store:
             for row in rows:
                 since, party = row["waiting_since"], row["waiting_party"]
                 answered = await connection.fetchval(
-                    "SELECT 1 FROM messages WHERE direction = 'inbound' AND date > $1 "
-                    "AND lower(body->'from'->>'email') = lower($2) LIMIT 1",
+                    "SELECT 1 FROM messages m JOIN case_messages cm ON cm.message_id = m.id "
+                    "WHERE cm.case_id = $3 AND m.direction = 'inbound' AND m.date > $1 "
+                    "AND lower(m.body->'from'->>'email') = lower($2) LIMIT 1",
                     since,
                     party,
+                    row["id"],
                 )
                 if answered:
                     continue
-                last = await connection.fetchval(
-                    "SELECT max((data->>'at')::timestamptz) FROM events "
+                last, silences = await connection.fetchrow(
+                    "SELECT max((data->>'at')::timestamptz), count(*) FROM events "
                     "WHERE case_id = $1 AND kind = 'no_reply' AND data->>'since' = $2",
                     row["id"],
                     since.isoformat(),
                 )
                 chase = timedelta(hours=CHASE_AFTER[Urgency(row["urgency"])])
                 if now < (last or since) + chase:
+                    continue
+                if silences + 1 >= MAX_SILENCES:
+                    give_up.append((row["id"], party))
                     continue
                 await connection.execute(
                     "INSERT INTO events (case_id, kind, text, data, sim_time) "
@@ -456,6 +501,12 @@ class Store:
                     now,
                 )
                 written.append(row["id"])
+        for case_id, party in give_up:
+            await self.hand_over(
+                case_id,
+                f"{party} has stayed silent after {MAX_SILENCES - 1} reminders. "
+                "Call them or find another contractor.",
+            )
         return written
 
     async def count_run_failure(self, case_id: int) -> int:
@@ -571,7 +622,7 @@ class Store:
 
         One transaction. A `sent` event is added (not a run-event) and the deadline is
         recomputed: the reply answers that person's waiting email (D15). Repeating it changes
-        nothing, and `MailboxSync` later skips the stored message. `send_seq` is the `send_started`
+        nothing, and `MailPoller` later skips the stored message. `send_seq` is the `send_started`
         event this finishes (D20).
         """
         body = strip_nul(message.model_dump(by_alias=True, mode="json"))
@@ -591,14 +642,7 @@ class Store:
                 case_id,
                 message.id,
             )
-            await connection.execute(
-                "INSERT INTO case_parties (case_id, email, role, name) VALUES ($1, $2, $3, $4) "
-                "ON CONFLICT DO NOTHING",
-                case_id,
-                party.email,
-                party.role,
-                party.name,
-            )
+            await connection.execute(PARTY_SQL, case_id, *party_args(party))
             if linked is not None:
                 await connection.execute(
                     "INSERT INTO events (case_id, kind, text, data, sim_time) "
@@ -785,6 +829,22 @@ class Store:
             sim_time=await self.sim_now(),
         )
 
+    async def record_tool_call(
+        self, case_id: int, tool: str, args: str, ok: bool, refusal: str = ""
+    ) -> int:
+        """Record one executed tool call of the case agent as a `tool` event; returns the `seq`.
+
+        For the cabinet only: `text` is the refusal (empty when the tool went ahead). Never a
+        run-event, so it makes no run.
+        """
+        return await self.add_event(
+            case_id,
+            "tool",
+            refusal,
+            {"tool": tool, "args": args, "ok": ok},
+            sim_time=await self.sim_now(),
+        )
+
     async def end_run(
         self,
         case_id: int,
@@ -846,7 +906,11 @@ class Store:
         `text` is the event text (default: the reason). Used by the agent's `hand_over` tool and by
         code that stops a run (unknown send outcome, out of steps, repeated failures).
         """
-        logger.warning("store: case %d goes to the operator: %s", case_id, reason)
+        logger.info(
+            "to a person: %s",
+            shorten(reason, 100),
+            extra=log_event("handover", case=case_id),
+        )
         return await self.end_run(
             case_id,
             status="needs_operator",
@@ -1010,14 +1074,7 @@ class Store:
             action.summary,
         )
         if action.party is not None:
-            await connection.execute(
-                "INSERT INTO case_parties (case_id, email, role, name) VALUES ($1, $2, $3, $4) "
-                "ON CONFLICT DO NOTHING",
-                case_id,
-                action.party.email,
-                action.party.role,
-                action.party.name,
-            )
+            await connection.execute(PARTY_SQL, case_id, *party_args(action.party))
         await connection.execute(
             "INSERT INTO events (case_id, kind, text, data, sim_time) "
             "VALUES ($1, 'email', $2, $3, $4)",

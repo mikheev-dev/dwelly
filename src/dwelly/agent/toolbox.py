@@ -43,7 +43,7 @@ from dwelly.agent.tools import (
     ToolResult,
     WaitFor,
 )
-from dwelly.core.log import log_context
+from dwelly.core.log import event, log_context, shorten
 from dwelly.mail.api import ApiError, MailboxApi
 from dwelly.mail.wire import Contact, parse_time
 from dwelly.model.client import ModelError
@@ -83,6 +83,9 @@ class Toolbox:
         self.guards = guards or Guards()
         self.judge = judge
         self.outbox = Outbox(store, api)
+        # Set by the agent loop: its `gate`, asked again right before an email goes out (the judge
+        # takes time, during which news or a person may have arrived). None: no recheck.
+        self.recheck: Callable[[], Awaitable[ToolResult | None]] | None = None
         self.sent = 0  # emails the model sent in this run (its budget); staff text does not count
         # a POST failed ambiguously: nothing more is sent in this run
         self.send_unknown = False
@@ -142,7 +145,12 @@ class Toolbox:
 
     def refuse(self, tool: str, text: str) -> ToolResult:
         """A guard said no: log it and tell the model."""
-        logger.warning("toolbox: guard refused %s: %s", tool, text)
+        logger.info(
+            "%s: %s",
+            tool,
+            shorten(text, 100),
+            extra=event("refused", case=self.case_id),
+        )
         return ToolResult(text, ok=False)
 
     # --- lookups ------------------------------------------------------------------------------
@@ -258,9 +266,16 @@ class Toolbox:
         )
 
     async def deliver(self, args: SendEmail) -> ToolResult:
-        """Send a checked email through `Outbox`; a send that may have gone out counts."""
+        """Send a checked email through `Outbox`; a send that may have gone out counts.
+
+        The agent's gate is asked once more first: its refusal (news, a person took the case) wins.
+        """
+        if self.recheck is not None:
+            stopped = await self.recheck()
+            if stopped is not None:
+                return self.refuse("send", stopped.text)
         contact = await self.contact_for(args.to)
-        to = Party(args.to, contact.role, contact.name) if contact else Party(args.to)
+        to = Party.from_contact(contact) if contact else Party(args.to)
         result = await self.outbox.send(
             self.case_id,
             to,
@@ -308,8 +323,9 @@ class Toolbox:
     async def judge_refusal(self, args: SendEmail) -> str | None:
         """Ask the judge about an email to a contractor who has no `authorised` event yet.
 
-        A judge that fails lets the email through (logged): the state check of `authorise_work`
-        is the rule, the judge only a second line. Its model call is stored like any other.
+        A judge that fails refuses the email (fail closed): the model is told to call
+        `authorise_work` if the email lets work start, otherwise to try again. Its model call is
+        stored like any other.
         """
         recipient = await self.contact_for(args.to)
         if self.judge is None or recipient is None or recipient.role != "contractor":
@@ -319,15 +335,11 @@ class Toolbox:
         try:
             verdict, record = await self.judge.judge(args.text, args.subject)
         except (ModelError, openai.OpenAIError) as error:
-            logger.warning(
-                "toolbox: contractor judge failed, email let through: %s", error
+            await self.record_judge_failure(error, "contractor judge")
+            return (
+                "Refused: could not check this email. If it lets the work start, call "
+                "authorise_work first; otherwise try again."
             )
-            failed = getattr(error, "record", None)
-            if failed is not None:
-                await self.store.record_model_call(
-                    failed, self.case_id, error=str(error), run_id=self.run_id
-                )
-            return None
         await self.store.record_model_call(record, self.case_id, run_id=self.run_id)
         if not verdict.authorises:
             return None
@@ -335,6 +347,35 @@ class Toolbox:
             f"Refused: this email reads as a go-ahead to the contractor ({verdict.reason}). "
             "To authorise work use authorise_work; to ask about price, time or access, "
             "word it as a question."
+        )
+
+    async def record_judge_failure(self, error: Exception, what: str) -> None:
+        """Log a failed judge call and store its model call."""
+        logger.warning("toolbox: %s failed, refusing: %s", what, error)
+        failed = getattr(error, "record", None)
+        if failed is not None:
+            await self.store.record_model_call(
+                failed, self.case_id, error=str(error), run_id=self.run_id
+            )
+
+    async def approval_judge_refusal(self, text: str, amount: float) -> str | None:
+        """Ask the judge whether the landlord's email approves `amount`; refuses when it does not or fails."""
+        if self.judge is None:
+            return None
+        try:
+            verdict, record = await self.judge.approves(strip_quoted(text), amount)
+        except (ModelError, openai.OpenAIError) as error:
+            await self.record_judge_failure(error, "approval judge")
+            return (
+                "Refused: could not check this email as an approval. Try record_approval "
+                "again, or hand_over."
+            )
+        await self.store.record_model_call(record, self.case_id, run_id=self.run_id)
+        if verdict.approves:
+            return None
+        return (
+            f"Refused: this email does not read as an approval of £{format_amount(amount)} "
+            f"({verdict.reason}). Ask the landlord again, or hand_over."
         )
 
     # --- quotes and approvals -------------------------------------------------------------------
@@ -392,6 +433,8 @@ class Toolbox:
             parse_time(message.date),
             parse_time(quote_mail.date) if quote_mail else None,
         )
+        if refusal is None:
+            refusal = await self.approval_judge_refusal(message.text, args.amount)
         if refusal:
             return self.refuse("record_approval", refusal)
         assert sender is not None  # check_approval refuses an unknown sender

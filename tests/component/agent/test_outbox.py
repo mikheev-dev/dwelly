@@ -1,5 +1,6 @@
 """`Outbox`, the one safe send (D20), on a real `Store` and the mock mailbox: no guards, no budget."""
 
+import logging
 from typing import Any
 
 import pytest
@@ -42,6 +43,17 @@ async def test_a_send_is_recorded_before_and_after_the_post_and_links_the_party(
         assert (started.data["role"], started.data["purpose"]) == ("contractor", "x")
         case = await h.store.case(h.case_id)
         assert case is not None and KEYLINE in {p.email for p in case.parties}
+
+
+async def test_the_sent_log_line_carries_the_new_text_without_quoted_history(
+    db: DbSchema, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    async with lab(db) as h:
+        text = "Can you attend?\n\nOn Mon, 13 Apr at 09:00, X wrote:\n> old"
+        await outbox(h).send(h.case_id, Party(KEYLINE, "contractor", "K"), text)
+    (record,) = [r for r in caplog.records if getattr(r, "kind", "") == "sent"]
+    assert record.body == "Can you attend?"  # type: ignore[attr-defined]
 
 
 async def test_a_reply_goes_into_the_thread_of_the_email_it_answers(

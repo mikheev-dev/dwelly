@@ -45,7 +45,6 @@ def test_operator_approval_counts_as_an_approval_of_the_current_quote() -> None:
     events = [
         quote(5, 240.0),
         decision(6, "approve"),
-        decision(7, "decline"),
         quote(8, 260.0),
         decision(9, "approve", amount=300),
     ]
@@ -125,6 +124,13 @@ def test_an_approval_does_not_cover_a_revised_quote() -> None:
         assert "290" in refusal
 
 
+def test_a_restated_quote_at_the_same_price_keeps_the_approval() -> None:
+    # Rehearsal 2026-12-22: Keyline restated "£290 stands" and the agent recorded it again after
+    # Peter had approved £290; the work was refused. The same price restated is the same quote.
+    restated = authorise([quote(1, 290.0), approval(2, 290.0), quote(3, 290.0)])
+    assert not isinstance(restated, str) and restated.basis == "landlord_approval"
+
+
 def test_without_a_quote_the_price_comes_first() -> None:
     refusal = authorise([])
     assert isinstance(refusal, str) and "price first" in refusal
@@ -140,8 +146,8 @@ def test_an_unknown_limit_is_refused_unless_an_approval_covers_the_quote() -> No
     )
 
 
-def test_an_emergency_with_an_operator_instruction_needs_no_quote() -> None:
-    told = [decision(1, "instruction")]
+def test_an_emergency_with_an_operator_approve_needs_no_quote() -> None:
+    told = [decision(1, "approve")]
     assert authorise(told, emergency=True) == Authorisation(None, "operator_emergency")
     assert authorise([quote(1, 400.0), *[decision(2, "approve")]], emergency=True) == (
         Authorisation(400.0, "operator_emergency")
@@ -150,7 +156,7 @@ def test_an_emergency_with_an_operator_instruction_needs_no_quote() -> None:
 
 def test_an_emergency_without_an_operator_instruction_is_refused() -> None:
     assert isinstance(authorise([], emergency=True), str)
-    declined = [decision(1, "instruction"), decision(2, "decline")]
+    declined = [decision(1, "approve"), decision(2, "decline")]
     assert isinstance(authorise(declined, emergency=True), str)  # the latest decides
 
 
@@ -176,3 +182,23 @@ def test_the_authorised_text_names_the_contractor_amount_and_basis() -> None:
     assert text == "Keyline, £290, basis: landlord approval"
     text = authorised_text("Brookside", Authorisation(None, "operator_emergency"))
     assert text == "Brookside, no quote, basis: operator emergency"
+
+
+# --- phase 6e: decline cancels, only `approve` opens the emergency exception --------------------
+
+
+def test_an_operator_decline_cancels_the_approvals_recorded_before_it() -> None:
+    events = [quote(1, 240.0), approval(2, 240.0), decision(3, "decline")]
+    assert effective_approvals(events) == []
+    assert authorise(events) != Authorisation(240.0, "landlord_approval")
+    assert isinstance(authorise(events), str)
+    later = [*events, approval(4, 240.0)]  # a fresh approval after the decline counts
+    assert authorise(later) == Authorisation(240.0, "landlord_approval")
+
+
+def test_an_emergency_without_quote_needs_an_explicit_operator_approve() -> None:
+    assert isinstance(authorise([decision(1, "instruction")], emergency=True), str)
+    assert authorise([decision(1, "approve")], emergency=True) == Authorisation(
+        None, "operator_emergency"
+    )
+    assert isinstance(authorise([decision(1, "decline")], emergency=True), str)

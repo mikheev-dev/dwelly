@@ -9,6 +9,7 @@ carries its `decision_seq` (the `send_started` of the email, or the `close` even
 import logging
 
 from dwelly.agent.outbox import Outbox, inbound_mail
+from dwelly.core.log import event
 from dwelly.store.records import RunSnapshot, StoredEvent
 from dwelly.store.store import RUN_EVENT_KINDS, Store
 
@@ -86,7 +87,9 @@ class StaffDecisions:
             text=decision.text or "Closed by the operator",
             data={"decision_seq": decision.seq},
         )
-        logger.info("agent: closed by the operator's decision %d", decision.seq)
+        logger.info(
+            "closed the case as decided", extra=event("operator", case=snapshot.case.id)
+        )
 
     async def send_staff_text(
         self, snapshot: RunSnapshot, decision: StoredEvent

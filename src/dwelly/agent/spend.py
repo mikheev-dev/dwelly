@@ -14,8 +14,6 @@ from dwelly.policy import approval_covers, spend_needs_approval
 from dwelly.store.records import StoredApproval, StoredEvent, StoredQuote
 
 Basis = Literal["within_limit", "landlord_approval", "operator_emergency"]
-# Operator decisions that tell the agent to act (a `decline`, `send_text` or `close` does not).
-ACTING_DECISIONS = ("instruction", "approve")
 
 
 @dataclass(frozen=True)
@@ -40,7 +38,7 @@ def effective_approvals(events: list[StoredEvent]) -> list[StoredApproval]:
 
     Product decision: an operator `approve` decision is staff approving (e.g. the landlord agreed
     by phone). It approves its `amount`, or without one the quote recorded most recently before it;
-    with neither it approves nothing.
+    with neither it approves nothing. An operator `decline` cancels every approval recorded before it.
     """
     found: list[StoredApproval] = []
     latest_quote: float | None = None
@@ -53,6 +51,8 @@ def effective_approvals(events: list[StoredEvent]) -> list[StoredApproval]:
                     e.seq, e.data["message_id"], e.data["approver"], e.data["amount"]
                 )
             )
+        elif e.kind == "operator_decision" and e.data.get("kind") == "decline":
+            found.clear()
         elif e.kind == "operator_decision" and e.data.get("kind") == "approve":
             amount = e.data.get("amount", latest_quote)
             if amount is not None:
@@ -61,11 +61,22 @@ def effective_approvals(events: list[StoredEvent]) -> list[StoredApproval]:
 
 
 def latest_quote_of(events: list[StoredEvent], contractor: str) -> StoredQuote | None:
-    """The contractor's most recent recorded quote, or None."""
+    """The contractor's current quote, or None: the latest price, as first recorded.
+
+    A quote restated at the same price (e.g. "£290 stands") is the same quote, so an approval or an
+    authorisation given after its first recording still holds. A different price is a new quote.
+    """
     quotes = [
         q for q in recorded_quotes(events) if q.contractor.lower() == contractor.lower()
     ]
-    return quotes[-1] if quotes else None
+    if not quotes:
+        return None
+    current = quotes[-1]
+    for earlier in reversed(quotes[:-1]):
+        if earlier.amount != current.amount:
+            break
+        current = earlier
+    return current
 
 
 def quote_and_approval_for(
@@ -79,10 +90,10 @@ def quote_and_approval_for(
     return latest.amount, max(later, default=None)
 
 
-def operator_instructs(events: list[StoredEvent]) -> bool:
-    """The latest operator decision tells the agent to act (`instruction` or `approve`)."""
+def operator_approves(events: list[StoredEvent]) -> bool:
+    """The latest operator decision is an explicit `approve` (an `instruction` is not one)."""
     decisions = [e for e in events if e.kind == "operator_decision"]
-    return bool(decisions) and decisions[-1].data.get("kind") in ACTING_DECISIONS
+    return bool(decisions) and decisions[-1].data.get("kind") == "approve"
 
 
 def authorisation_for(
@@ -90,12 +101,12 @@ def authorisation_for(
 ) -> Authorisation | str:
     """May `contractor` be told to do the work now? An `Authorisation`, or the refusal text for the model.
 
-    Allowed: an emergency whose latest operator decision tells the agent to act (no quote needed);
+    Allowed: an emergency whose latest operator decision is an explicit `approve` (no quote needed);
     the contractor's latest quote within `limit`; or an approval recorded after that quote that
     covers it (the landlord's, or an operator `approve`).
     """
     quote, approved = quote_and_approval_for(events, contractor)
-    if emergency and operator_instructs(events):
+    if emergency and operator_approves(events):
         return Authorisation(quote, "operator_emergency")
     if quote is None:
         return (

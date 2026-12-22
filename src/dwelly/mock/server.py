@@ -212,7 +212,9 @@ class MockServer:
             elapsed_ms = (time.perf_counter() - started) * 1000
             ids = {"message_id": request[MESSAGE_ID]} if MESSAGE_ID in request else {}
             with log_context(**ids):
-                logger.info(
+                # every poll passes here: routine requests only at DEBUG
+                logger.log(
+                    logging.DEBUG if status < 400 else logging.INFO,
                     "mock %s %s -> %d in %.0fms",
                     request.method,
                     request.path,

@@ -71,10 +71,10 @@ class Decider:
         self.contact = contact
         self.directory = directory
         self.cases = {case.id: case for case in open_cases}
-        self.sender = Party(
-            message.from_.email,
-            contact.role if contact else None,
-            contact.name if contact else message.from_.name,
+        self.sender = (
+            Party.from_contact(contact)
+            if contact
+            else Party(message.from_.email, None, message.from_.name)
         )
 
     def decide(self, output: TriageOutput) -> TriageDecision:

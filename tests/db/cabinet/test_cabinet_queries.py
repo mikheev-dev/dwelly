@@ -5,7 +5,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from dwelly.cabinet.queries import CabinetQueries
+from dwelly.mail.wire import ApprovalLimit, Contact, Property
+from dwelly.mock.model_proxy import call_cost
 from dwelly.model.client import CallRecord
+from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.db.store.test_store import make_message
 from tests.support import DbSchema
@@ -366,3 +369,172 @@ async def test_pending_quote_is_shown_until_it_is_approved(db: DbSchema) -> None
         assert await amount() == 400.0
         await queries.decide(case_id, "approve", "")
         assert await amount() is None
+
+
+# --- phase 6b: plain card fields, addresses, live strip and feed --------------------------------
+
+
+@pytest.mark.db
+async def test_card_knows_author_awaited_party_handover_and_running(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store, status="waiting")
+        await store.pool.execute(
+            "INSERT INTO case_parties (case_id, email, role, name) "
+            "VALUES ($1, 'peter@example.com', 'landlord', 'Peter')",
+            case_id,
+        )
+        await store.pool.execute(
+            "UPDATE cases SET waiting_party = 'peter@example.com', waiting_since = $2, "
+            "claimed_by = 'run_1', property_id = 'prop_8_quay_5' WHERE id = $1",
+            case_id,
+            T0,
+        )
+        await store.add_event(case_id, "handover", "x", sim_time=T0)
+        (card,) = (await CabinetQueries(db.url, db.schema).overview()).cards
+        assert card.author == "Aisha"
+        assert card.waiting_name == "Peter"
+        assert card.waiting_since == T0
+        assert card.handed_at == T0
+        assert card.property_id == "prop_8_quay_5"
+        assert card.running is True
+
+
+def tenant_contact() -> Contact:
+    return Contact(
+        email="aisha@example.com",
+        name="Aisha",
+        role="tenant",
+        phone="07700 900123",
+        properties=[
+            Property(
+                id="prop_8_quay_5",
+                address="Flat 5, 8 Quay St",
+                approval_limit=ApprovalLimit(amount=200, currency="GBP"),
+            )
+        ],
+        trades=[],
+    )
+
+
+@pytest.mark.db
+async def test_contact_snapshot_stored_by_triage_is_read_by_the_cabinet(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        await store.insert_messages([make_message(1, date=T0)], "cur")
+        action = CaseAction(
+            case_id=None,
+            urgency="urgent",
+            title="Leak",
+            property_id="prop_8_quay_5",
+            party=Party.from_contact(tenant_contact()),
+        )
+        [case_id] = await store.apply_triage("msg_1", [action]) or []
+        other = await store.add_case("Rent", "routine")
+        await store.pool.execute(
+            "UPDATE cases SET property_id = 'prop_2_x' WHERE id = $1", other
+        )
+        queries = CabinetQueries(db.url, db.schema)
+        assert (await queries.overview()).addresses == {
+            "prop_8_quay_5": "Flat 5, 8 Quay St"
+        }
+        detail = await queries.case_detail(case_id)
+        assert detail is not None
+        assert detail.addresses == {"prop_8_quay_5": "Flat 5, 8 Quay St"}
+        [party] = detail.parties
+        assert (party.phone, party.approval_limit) == ("07700 900123", "GBP 200")
+
+
+@pytest.mark.db
+async def test_live_strip_counts_queues_running_cases_and_cost(db: DbSchema) -> None:
+    async with db.store() as store:
+        await store.insert_messages(
+            [make_message(1, date=T0), make_message(2, date=T0 + timedelta(minutes=5))],
+            "cur",
+        )
+        queued = await store.add_case("Queued", "routine")
+        await store.add_event(queued, "email", "", {"message_id": "msg_1"})
+        running = await store.add_case("Running", "urgent")
+        await store.add_event(running, "email", "", {"message_id": "msg_2"})
+        await store.pool.execute(
+            "UPDATE cases SET claimed_by = 'run_1' WHERE id = $1", running
+        )
+        idle = await store.add_case("Idle", "routine", status="needs_operator")
+        await store.add_event(idle, "email", "", {"message_id": "msg_2"})
+        await store.pool.execute(  # one deadline passed, one still to come
+            "UPDATE cases SET deadline = $2 WHERE id = $1", queued, T0
+        )
+        await store.pool.execute(
+            "UPDATE cases SET deadline = $2 WHERE id = $1",
+            running,
+            T0 + timedelta(hours=4),
+        )
+        await store.record_model_call(
+            call("anthropic/claude-sonnet-5.5", "triage", 1000, 10)
+        )
+        strip = await CabinetQueries(db.url, db.schema).live_strip()
+        assert strip.sim_now == T0 + timedelta(minutes=5)
+        assert strip.untriaged == 2
+        assert strip.queued == 1
+        assert strip.running == [running]
+        assert strip.overdue == 1
+        assert strip.cost["triage"] == pytest.approx(
+            call_cost("anthropic/claude-sonnet-5.5", 1000, 10)
+        )
+
+
+@pytest.mark.db
+async def test_feed_is_newest_first_filtered_and_limited(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)
+        other = await store.add_case("Other", "routine")
+        await store.add_event(case_id, "email", "Leak", {"topic": "maintenance"})
+        await store.add_event(case_id, "send_started", "Sending")
+        await store.record_tool_call(case_id, "send_email", "to=a", False, "Refused: x")
+        await store.record_model_call(
+            CallRecord("c1", "case_agent", "m", {"big": "prompt"}, {}, 5, 2, 9),
+            case_id,
+            run_id="run_1",
+        )
+        await store.add_event(other, "note", "elsewhere")
+        queries = CabinetQueries(db.url, db.schema)
+        rows = await queries.feed(case_id=case_id)
+        titles = [r.title for r in rows]
+        # newest first; the send is shown by its email, not by its events
+        assert titles == [
+            "New agent run. Agent answered without a tool",
+            "Refused: send email",
+            "Email sorted into the case (maintenance)",
+            "Email from Aisha",
+        ]
+        assert rows[0].call_id is not None
+        assert [r.title for r in await queries.feed(groups=["tool"])] == [
+            "Refused: send email"
+        ]
+        assert [r.title for r in await queries.feed(limit=1)] == ["Note"]
+        call_row = await queries.call(rows[0].call_id)
+        assert call_row is not None
+        assert call_row.request == {"big": "prompt"}
+        assert await queries.call(999) is None
+
+
+@pytest.mark.db
+async def test_tool_events_are_written_for_ok_and_refused_calls(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)
+        await store.record_tool_call(case_id, "find_contact", "email=k@x", True)
+        await store.record_tool_call(case_id, "send_email", "to=a", False, "Refused: x")
+        tools = [e for e in await store.case_events(case_id) if e.kind == "tool"]
+        assert [(e.text, e.data) for e in tools] == [
+            ("", {"tool": "find_contact", "args": "email=k@x", "ok": True}),
+            ("Refused: x", {"tool": "send_email", "args": "to=a", "ok": False}),
+        ]
+        # never a run-event: a tool event makes no run
+        await store.pool.execute(
+            "UPDATE cases SET status = 'open', handled_upto = "
+            "(SELECT max(seq) FROM events) - 2 WHERE id = $1",
+            case_id,
+        )
+        assert await store.claim_case("run_1") is None

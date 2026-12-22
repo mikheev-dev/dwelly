@@ -28,6 +28,7 @@ The caller (`Dispatcher`) owns the claim: `finish_case(seen_upto)` after a handl
 """
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,12 +37,13 @@ from openai import ContentFilterFinishReasonError, LengthFinishReasonError
 from openai.types.chat import ParsedChatCompletionMessage, ParsedFunctionToolCall
 
 from dwelly.agent.judge import ContractorJudge
+from dwelly.agent.narrate import model_line, news_line, run_reason, tool_line
 from dwelly.agent.outbox import Outbox
 from dwelly.agent.prompt import CasePrompt, KnownFacts
 from dwelly.agent.staff import StaffDecisions, pending_code_decisions
 from dwelly.agent.toolbox import Toolbox
 from dwelly.agent.tools import ToolResult
-from dwelly.core.log import log_context
+from dwelly.core.log import event, log_context
 from dwelly.mail.api import ApiError, MailboxApi
 from dwelly.model.client import Messages, ModelClient, ModelError
 from dwelly.store.records import CaseView, RunSnapshot
@@ -73,6 +75,8 @@ TRIAGE_PENDING = (
 )
 TAKEN = "Refused: a person has taken this case. Nothing was done; stop now."
 SEND_UNKNOWN = "send outcome unknown: an earlier email may or may not have gone out"
+ARGS_LIMIT = 160  # characters of a `tool` event's argument summary
+VALUE_LIMIT = 60  # characters of one argument in it
 
 
 @dataclass(frozen=True)
@@ -177,13 +181,13 @@ class CaseAgent:
     async def run(self, case_id: int, run_id: str) -> RunResult:
         """One run. Exceptions (model, database) reach the caller, which releases the claim."""
         with log_context(case_id=str(case_id), run_id=run_id):
-            logger.info("agent: run starts")
             started = await self.start_run(case_id, run_id)
             if isinstance(started, RunResult):
                 result = started
             else:
                 result = await self.run_steps(started)
-            logger.info("agent: run ends, handled=%s", result.handled)
+            outcome = "handled" if result.handled else "given back, runs again later"
+            logger.info(outcome, extra=event("run_end", case=case_id))
             return result
 
     # --- before the first model call -----------------------------------------------------------
@@ -198,11 +202,14 @@ class CaseAgent:
         snapshot = await self.store.load_run_snapshot(case_id)
         if not still_runnable(snapshot.case):
             return RunResult(handled=False, seen_upto=0)
+        logger.info(
+            "start: %s", run_reason(snapshot.events), extra=event("run", case=case_id)
+        )
         if reconciled.unknown:
             await self.store.hand_over(case_id, SEND_UNKNOWN)
             return RunResult(handled=True, seen_upto=snapshot.seen_upto)
         if not reconciled.ready:
-            logger.info("agent: sync is behind an earlier send, trying later")
+            logger.info("waiting for the poller to see an earlier send")
             return RunResult(handled=False, seen_upto=0)
         decisions = pending_code_decisions(snapshot.events)
         if decisions:
@@ -226,13 +233,16 @@ class CaseAgent:
         if facts is not None:
             toolbox.looked_up.update(facts.verified_emails())
         prompt = CasePrompt(snapshot.case, snapshot.mail, snapshot.events, facts)
-        return RunState(
+        state = RunState(
             case=snapshot.case,
             run_id=run_id,
             toolbox=toolbox,
             conversation=prompt.messages(),
             seen_upto=snapshot.seen_upto,
         )
+        # The judge takes time: the gate is asked again right before an email goes out.
+        toolbox.recheck = lambda: self.gate(state, "send_email")
+        return state
 
     # --- the steps -------------------------------------------------------------------------------
 
@@ -241,7 +251,10 @@ class CaseAgent:
         for step in range(1, MAX_CALLS + 1):
             news = await self.catch_up(state)
             if not still_runnable(state.case):
-                logger.info("agent: a person has the case, stopping")
+                logger.info(
+                    "a person has the case, stopping",
+                    extra=event("run", case=state.case_id),
+                )
                 return RunResult(handled=False, seen_upto=state.seen_upto)
             if news is not None:
                 state.add_user(news)
@@ -265,7 +278,10 @@ class CaseAgent:
         if not news.events:
             return None
         state.seen_upto = news.events[-1].seq
-        logger.info("agent: news: %s", [e.kind for e in news.events])
+        logger.debug("agent: news: %s", [e.kind for e in news.events])
+        line = news_line(news.mail, news.case.parties)
+        if line is not None:
+            logger.info(line, extra=event("run", case=state.case_id))
         return CasePrompt(news.case, news.mail, news.events).news()
 
     async def ask_model(
@@ -291,6 +307,10 @@ class CaseAgent:
         await self.store.record_model_call(
             record, case_id=state.case_id, run_id=state.run_id
         )
+        tools = [
+            c.function.name for c in reply.tool_calls or [] if c.type == "function"
+        ]
+        logger.info(model_line(record, tools), extra=event("model", case=state.case_id))
         return reply
 
     async def apply_tool_calls(
@@ -305,26 +325,48 @@ class CaseAgent:
         state.add_assistant(reply.content, calls)
         for call in calls:
             result = await self.run_tool(state, call)
-            logger.info(
-                "agent: %s -> ok=%s terminal=%s",
-                call.function.name,
-                result.ok,
-                result.terminal,
-            )
+            self.log_tool(state, call, result)
             state.add_tool_result(call.id, result.text)
             if result.terminal:
                 return RunResult(handled=result.ok, seen_upto=state.seen_upto)
         state.add_queued_news()
         return None
 
+    def log_tool(
+        self, state: RunState, call: ParsedFunctionToolCall, result: ToolResult
+    ) -> None:
+        """An INFO line for an outcome worth reading (`narrate.tool_line`); the rest at DEBUG."""
+        name = call.function.name
+        line = tool_line(
+            name, call.function.parsed_arguments, result, state.case.parties
+        )
+        if line is None:
+            logger.debug(
+                "agent: %s -> ok=%s terminal=%s", name, result.ok, result.terminal
+            )
+        else:
+            kind, text = line
+            logger.info(text, extra=event(kind, case=state.case_id))
+
     async def run_tool(
         self, state: RunState, call: ParsedFunctionToolCall
     ) -> ToolResult:
-        """One tool call: the code-side `gate` first, then the tool itself."""
-        refusal = await self.gate(state, call.function.name)
-        if refusal is not None:
-            return refusal
-        return await state.toolbox.dispatch(call)
+        """One tool call: the code-side `gate` first, then the tool itself; a `tool` event either way.
+
+        The event is for the cabinet only (the model never sees it as history).
+        """
+        name = call.function.name
+        result = await self.gate(state, name)
+        if result is None:
+            result = await state.toolbox.dispatch(call)
+        await self.store.record_tool_call(
+            state.case_id,
+            name,
+            tool_args_summary(call.function.arguments),
+            result.ok,
+            "" if result.ok else result.text,
+        )
+        return result
 
     # --- the gate (D11) ----------------------------------------------------------------------------
 
@@ -376,3 +418,21 @@ class CaseAgent:
             waited += self.timing.pending_poll_s
             untriaged = await self.store.count_untriaged_from(parties)
         return untriaged
+
+
+def cut(text: str, limit: int) -> str:
+    """`text` on one line, at most `limit` characters (an ellipsis marks a cut)."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def tool_args_summary(arguments: str) -> str:
+    """A tool call's JSON arguments as short `key=value` pairs for the `tool` event."""
+    try:
+        parsed = json.loads(arguments) if arguments else {}
+    except json.JSONDecodeError:
+        return cut(arguments, ARGS_LIMIT)
+    if not isinstance(parsed, dict):
+        return cut(str(parsed), ARGS_LIMIT)
+    pairs = [f"{key}={cut(str(value), VALUE_LIMIT)}" for key, value in parsed.items()]
+    return cut(", ".join(pairs), ARGS_LIMIT)

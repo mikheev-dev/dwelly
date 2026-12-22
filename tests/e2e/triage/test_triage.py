@@ -3,7 +3,7 @@
 from datetime import timedelta
 
 from dwelly.mail.wire import parse_time
-from dwelly.policy import Topic, Urgency, deadline
+from dwelly.policy import REPLY_HOURS, Topic, Urgency, deadline
 from dwelly.triage.models import TriageOutput
 from tests.e2e.harness import Harness
 from tests.support import DbSchema, RuleModel, build_issue
@@ -66,7 +66,9 @@ async def test_the_story_emails_become_the_expected_cases(db: DbSchema) -> None:
         door = await h.wait_for_case(party=AISHA)
         assert door.urgency == "urgent" and door.status == "open"
         assert door.deadline == deadline(parse_time(stored.date), Urgency.URGENT)
-        assert door.deadline == parse_time(stored.date) + timedelta(hours=4)
+        assert door.deadline == parse_time(stored.date) + timedelta(
+            hours=REPLY_HOURS[Urgency.URGENT]
+        )
 
         leak = await h.wait_for_case(party=LEO)
         assert (leak.urgency, leak.status) == ("emergency", "needs_operator")

@@ -1,11 +1,20 @@
-"""Pure decisions of the mailbox sync: what to do when a poll fails."""
+"""Pure decisions of the mailbox poller: what to do when a poll fails."""
+
+import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from dwelly.mail.api import ApiError
-from dwelly.mail.sync import Decision, SyncTiming, backoff_delay, decide_failure
+from dwelly.mail.poller import (
+    Decision,
+    MailPoller,
+    PollTiming,
+    backoff_delay,
+    decide_failure,
+)
 
-TIMING = SyncTiming(interval_s=2.0, backoff_base_s=2.0, backoff_cap_s=30.0)
+TIMING = PollTiming(interval_s=2.0, backoff_base_s=2.0, backoff_cap_s=30.0)
 
 
 def error(status: int | None, code: str) -> ApiError:
@@ -53,3 +62,29 @@ def test_a_422_without_a_cursor_in_use_is_retried() -> None:
 
 def test_backoff_delay_is_shared_with_database_errors() -> None:
     assert [backoff_delay(n, TIMING) for n in (1, 2, 6)] == [2.0, 4.0, 30.0]
+
+
+async def test_a_poll_request_during_a_poll_is_not_lost() -> None:
+    async def cursor() -> None:
+        return None
+
+    store = SimpleNamespace(cursor=cursor)
+    poller = MailPoller(store, None, PollTiming(interval_s=30.0))  # type: ignore[arg-type]
+    polls = 0
+    second_poll = asyncio.Event()
+
+    async def fake_poll(cursor: str | None) -> list[str]:
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            poller.poll_now()  # an event arrives while this poll is still running
+        else:
+            second_poll.set()
+        return []
+
+    poller.poll_once = fake_poll  # type: ignore[method-assign]
+    task = asyncio.create_task(poller.run())
+    try:
+        await asyncio.wait_for(second_poll.wait(), timeout=1)  # not after 30 s
+    finally:
+        task.cancel()

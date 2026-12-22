@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from dwelly.policy import REPLY_HOURS, Urgency
 from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.support import T0, DbSchema, build_message, run_ddl
@@ -60,7 +61,7 @@ async def test_apply_triage_creates_the_case_with_links_party_event_and_deadline
         assert case.property_id == "prop_31_orchard_2"
         assert case.parties == [AISHA]
         assert case.thread_ids == ["thr_m1"]
-        assert case.deadline == T0 + timedelta(hours=4)
+        assert case.deadline == T0 + timedelta(hours=REPLY_HOURS[Urgency.URGENT])
         events = await store.case_events(ids[0])
         assert [e.kind for e in events] == ["email"]
         assert events[0].data["message_id"] == "m1"

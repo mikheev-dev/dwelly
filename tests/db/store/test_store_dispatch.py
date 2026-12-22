@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from dwelly.model.client import CallRecord
-from dwelly.policy import CHASE_AFTER, Urgency
+from dwelly.policy import CHASE_AFTER, MAX_SILENCES, Urgency
 from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.support import T0, DbSchema, build_message
@@ -272,6 +272,45 @@ async def test_no_reply_ignores_cases_a_person_or_a_run_has(db: DbSchema) -> Non
             "UPDATE cases SET claimed_by = 'x' WHERE id = $1", busy
         )
         assert await store.write_due_no_reply_events(T0 + timedelta(days=2)) == [plain]
+
+
+async def test_an_email_of_the_awaited_party_in_another_case_does_not_answer(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        waiting = await waiting_case(store)
+        other = await new_case(store, "other", sender=PETER)  # Peter writes, elsewhere
+        answer = build_message(
+            "m2", sender=PETER, date=T0 + timedelta(minutes=30), thread_id="thr_o"
+        )
+        await store.insert_messages([answer], "c2")
+        await store.apply_triage(
+            "m2",
+            [CaseAction(case_id=other, urgency="urgent", party=Party(PETER), text="x")],
+        )
+        chase = timedelta(hours=CHASE_AFTER[Urgency.URGENT])
+        assert waiting in await store.write_due_no_reply_events(T0 + chase)
+
+
+async def test_the_third_silence_hands_the_case_over_instead_of_a_new_run(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        case_id = await waiting_case(store)
+        chase = timedelta(hours=CHASE_AFTER[Urgency.URGENT])
+        for n in range(1, MAX_SILENCES):
+            assert await store.write_due_no_reply_events(T0 + chase * n) == [case_id]
+            claimed = await store.claim_case(f"run-{n}")
+            assert claimed == case_id
+            await store.release_claim(case_id, f"run-{n}")
+        assert await store.write_due_no_reply_events(T0 + chase * MAX_SILENCES) == []
+        case = await store.case(case_id)
+        assert case is not None and case.status == "needs_operator"
+        assert PETER in (case.waiting_for or "") and "silent" in (
+            case.waiting_for or ""
+        )
+        kinds = [e.kind for e in await store.case_events(case_id)]
+        assert kinds.count("no_reply") == MAX_SILENCES - 1 and "handover" in kinds
 
 
 # --- run failures live in the database --------------------------------------------------------

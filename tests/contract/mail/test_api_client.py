@@ -148,7 +148,7 @@ def test_request_is_logged_without_key(
     async def scenario(api: MailboxApi) -> None:
         await api.list_page()
 
-    with caplog.at_level(logging.INFO, logger="dwelly.mail.api"):
+    with caplog.at_level(logging.DEBUG, logger="dwelly.mail.api"):
         run(mock_app, scenario)
     lines = [r.getMessage() for r in caplog.records if r.name == "dwelly.mail.api"]
     assert len(lines) == 1
@@ -173,7 +173,7 @@ def test_list_messages_follows_pages_past_the_max_page_size(
         newer, _ = await api.list_messages(cursor)
         assert [m.id for m in newer] == [fresh.id]
 
-    with caplog.at_level(logging.INFO, logger="dwelly.mail.api"):
+    with caplog.at_level(logging.DEBUG, logger="dwelly.mail.api"):
         run(mock_app, scenario)
     lines = [r.getMessage() for r in caplog.records if r.name == "dwelly.mail.api"]
     # 120 messages at the default page size of 50: three requests, then an empty poll, then one new.
@@ -256,7 +256,7 @@ def test_log_shows_real_path_but_error_keeps_template(
             await api.get_message("msg_x")
         assert caught.value.operation == "GET /messages/{id}"
 
-    with caplog.at_level(logging.INFO, logger="dwelly.mail.api"):
+    with caplog.at_level(logging.DEBUG, logger="dwelly.mail.api"):
         run(mock_app, scenario)
     lines = [r.getMessage() for r in caplog.records if r.name == "dwelly.mail.api"]
     assert lines[0].startswith("api GET /messages/msg_x -> 404 in ")

@@ -17,11 +17,19 @@ import asyncpg
 
 from dwelly.cabinet.view import (
     CaseCard,
+    FeedRow,
+    LiveStrip,
     UsageRow,
-    call_cost,
+    call_detail,
+    call_title,
+    event_row,
+    is_overdue,
+    mail_row,
+    merge_feed,
 )
+from dwelly.mock.model_proxy import call_cost
 from dwelly.store.records import Party
-from dwelly.store.store import init_connection
+from dwelly.store.store import RUN_EVENT_KINDS, init_connection
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +39,19 @@ TEXT_KINDS = ("instruction", "send_text")
 
 # `quote_amount`: the latest `quote` while no approval (the landlord's `approval` event, or an
 # operator `approve` decision) came after it; the shapes are those of `Store.record_quote`.
+# `author`: who wrote the case's first inbound email; `waiting_name`: the awaited party's name.
 CARD_SQL = """
     SELECT c.id, c.title, c.urgency, c.status, c.summary, c.deadline, c.waiting_for,
+        c.waiting_party, c.waiting_since, c.property_id, c.claimed_by IS NOT NULL AS running,
         (SELECT max(e.sim_time) FROM events e WHERE e.case_id = c.id) AS last_activity,
+        (SELECT max(e.sim_time) FROM events e WHERE e.case_id = c.id AND e.kind = 'handover')
+            AS handed_at,
+        (SELECT coalesce(m.body->'from'->>'name', m.body->'from'->>'email')
+           FROM case_messages cm JOIN messages m ON m.id = cm.message_id
+          WHERE cm.case_id = c.id AND m.direction = 'inbound'
+          ORDER BY m.date, m.id LIMIT 1) AS author,
+        (SELECT p.name FROM case_parties p
+          WHERE p.case_id = c.id AND lower(p.email) = lower(c.waiting_party)) AS waiting_name,
         (SELECT q.data FROM events q WHERE q.case_id = c.id AND q.kind = 'quote'
            AND NOT EXISTS (
                SELECT 1 FROM events a WHERE a.case_id = c.id AND a.seq > q.seq
@@ -42,13 +60,28 @@ CARD_SQL = """
          ORDER BY q.seq DESC LIMIT 1) AS quote
     FROM cases c"""
 
+# Property addresses come from the contact snapshot stored with the parties (`case_parties`).
+ADDRESS_SQL = """
+    SELECT DISTINCT ON (property_id) property_id AS id, address
+    FROM case_parties
+    WHERE property_id = ANY($1::text[]) AND address IS NOT NULL
+    ORDER BY property_id, case_id DESC"""
+
+# Cases that need a run (a run-event newer than `handled_upto`) and that no run holds.
+QUEUED_SQL = """
+    SELECT count(*) FROM cases c
+    WHERE c.status IN ('open', 'waiting') AND c.claimed_by IS NULL
+      AND EXISTS (SELECT 1 FROM events e WHERE e.case_id = c.id
+                  AND e.seq > c.handled_upto AND e.kind = ANY($1))"""
+
 
 @dataclass(frozen=True)
 class Overview:
-    """All cards and the simulated "now" (None before any mail)."""
+    """All cards, the simulated "now" (None before any mail) and the known property addresses."""
 
     now: datetime | None
     cards: list[CaseCard]
+    addresses: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -63,6 +96,7 @@ class TimelineItem:
     thread_id: str | None = None
     message_id: str | None = None
     sender: str | None = None
+    sender_name: str | None = None
     recipients: list[str] | None = None
     suspicious: bool = False
     risk_reason: str | None = None
@@ -72,6 +106,8 @@ class TimelineItem:
 class CallRow:
     """A model call of the case, with its full request and response."""
 
+    id: int
+    case_id: int | None
     purpose: str
     model: str
     prompt_tokens: int
@@ -91,6 +127,7 @@ class CaseDetail:
     card: CaseCard
     parties: list[Party]
     timeline: list[TimelineItem]
+    addresses: dict[str, str]  # property id → address, when the cabinet knows it
 
 
 def amount_of(quote: dict[str, Any] | None) -> float | None:
@@ -115,6 +152,13 @@ def card_of(row: asyncpg.Record) -> CaseCard:
         waiting_for=row["waiting_for"],
         last_activity=row["last_activity"],
         quote_amount=amount_of(row["quote"]),
+        author=row["author"],
+        waiting_party=row["waiting_party"],
+        waiting_name=row["waiting_name"],
+        waiting_since=row["waiting_since"],
+        handed_at=row["handed_at"],
+        property_id=row["property_id"],
+        running=row["running"],
     )
 
 
@@ -141,11 +185,129 @@ class CabinetQueries:
     # --- reads -------------------------------------------------------------------------------
 
     async def overview(self) -> Overview:
-        """Every case as a card (unordered; the app orders them) and the sim "now"."""
+        """Every case as a card (unordered; the app orders them), the sim "now", the addresses."""
         async with self.connect() as connection:
             now = await connection.fetchval("SELECT max(date) FROM messages")
             rows = await connection.fetch(CARD_SQL)
-        return Overview(now, [card_of(row) for row in rows])
+            addresses = await self.fetch_addresses(
+                connection, [row["property_id"] for row in rows]
+            )
+        return Overview(now, [card_of(row) for row in rows], addresses)
+
+    async def fetch_addresses(
+        self, connection: asyncpg.Connection, property_ids: list[str | None]
+    ) -> dict[str, str]:
+        """Property id → address, from the stored contact snapshots; unknown ids are left out."""
+        ids = sorted({i for i in property_ids if i})
+        if not ids:
+            return {}
+        rows = await connection.fetch(ADDRESS_SQL, ids)
+        return {row["id"]: row["address"].strip() for row in rows if row["address"]}
+
+    async def live_strip(self) -> LiveStrip:
+        """The live page's "now": sim time, triage queue, run queue, running cases, cost per purpose."""
+        async with self.connect() as connection:
+            now = await connection.fetchval("SELECT max(date) FROM messages")
+            untriaged = await connection.fetchval(
+                "SELECT count(*) FROM messages "
+                "WHERE direction = 'inbound' AND triaged_at IS NULL"
+            )
+            queued = await connection.fetchval(QUEUED_SQL, RUN_EVENT_KINDS)
+            running = await connection.fetch(
+                "SELECT id FROM cases WHERE claimed_by IS NOT NULL ORDER BY id"
+            )
+            cards = [card_of(r) for r in await connection.fetch(CARD_SQL)]
+            usage = await connection.fetch(
+                "SELECT purpose, model, sum(prompt_tokens) AS prompt, "
+                "sum(completion_tokens) AS completion FROM model_calls GROUP BY purpose, model"
+            )
+        cost: dict[str, float] = {}
+        for r in usage:
+            cost[r["purpose"]] = cost.get(r["purpose"], 0.0) + call_cost(
+                r["model"], r["prompt"], r["completion"]
+            )
+        overdue = sum(is_overdue(card, now) for card in cards)
+        return LiveStrip(
+            now, untriaged, queued, [r["id"] for r in running], cost, overdue
+        )
+
+    async def feed(
+        self,
+        limit: int = 80,
+        case_id: int | None = None,
+        groups: list[str] | None = None,
+    ) -> list[FeedRow]:
+        """Everything that happened, newest first: mail, events and model calls (see `merge_feed`).
+
+        Each source gives its newest `limit` rows (of the case, when given); the merge cuts again.
+        Model calls are read without their request (heavy): `call` loads one in full.
+        """
+        async with self.connect() as connection:
+            mail = await connection.fetch(
+                "SELECT m.inserted_at, m.direction, m.body, m.suspicious, "
+                "(SELECT min(cm.case_id) FROM case_messages cm WHERE cm.message_id = m.id) "
+                "AS case_id FROM messages m "
+                "WHERE $2::bigint IS NULL OR EXISTS (SELECT 1 FROM case_messages cm "
+                "WHERE cm.message_id = m.id AND cm.case_id = $2) "
+                "ORDER BY m.inserted_at DESC, m.id DESC LIMIT $1",
+                limit,
+                case_id,
+            )
+            events = await connection.fetch(
+                "SELECT created_at, case_id, kind, text, data FROM events "
+                "WHERE kind NOT IN ('send_started', 'sent') "
+                "AND ($2::bigint IS NULL OR case_id = $2) ORDER BY seq DESC LIMIT $1",
+                limit,
+                case_id,
+            )
+            calls = await connection.fetch(
+                "SELECT * FROM (SELECT id, created_at, case_id, purpose, model, response, "
+                "prompt_tokens, completion_tokens, latency_ms, error, "
+                "CASE WHEN run_id IS NULL THEN NULL "
+                "ELSE row_number() OVER (PARTITION BY run_id ORDER BY id) END AS step "
+                "FROM model_calls WHERE $2::bigint IS NULL OR case_id = $2) c "
+                "ORDER BY id DESC LIMIT $1",
+                limit,
+                case_id,
+            )
+            addresses = await self.fetch_addresses(
+                connection,
+                [
+                    r["property_id"]
+                    for r in await connection.fetch("SELECT property_id FROM cases")
+                ],
+            )
+        rows: list[FeedRow] = [
+            mail_row(
+                r["inserted_at"],
+                r["case_id"],
+                r["direction"],
+                r["body"],
+                r["suspicious"],
+            )
+            for r in mail
+        ]
+        for r in events:
+            row = event_row(
+                r["created_at"],
+                r["case_id"],
+                r["kind"],
+                r["text"],
+                r["data"],
+                addresses,
+            )
+            if row is not None:
+                rows.append(row)
+        rows += [feed_call_row(r) for r in calls]
+        return merge_feed(rows, groups, case_id, limit)
+
+    async def call(self, call_id: int) -> CallRow | None:
+        """One model call in full (request and response), for the live page's inspector."""
+        async with self.connect() as connection:
+            row = await connection.fetchrow(
+                "SELECT * FROM model_calls WHERE id = $1", call_id
+            )
+        return None if row is None else call_row(row)
 
     async def case_detail(self, case_id: int) -> CaseDetail | None:
         """The case page: header, parties, one timeline of mail and events."""
@@ -155,7 +317,8 @@ class CabinetQueries:
                 return None
             now = await connection.fetchval("SELECT max(date) FROM messages")
             parties = await connection.fetch(
-                "SELECT email, role, name FROM case_parties WHERE case_id = $1 ORDER BY email",
+                "SELECT email, role, name, phone, property_id, address, approval_limit "
+                "FROM case_parties WHERE case_id = $1 ORDER BY email",
                 case_id,
             )
             mail = await connection.fetch(
@@ -169,11 +332,13 @@ class CabinetQueries:
                 "ORDER BY seq",
                 case_id,
             )
+            addresses = await self.fetch_addresses(connection, [row["property_id"]])
         return CaseDetail(
             now=now,
             card=card_of(row),
             parties=[Party(**dict(party)) for party in parties],
             timeline=build_timeline(mail, events),
+            addresses=addresses,
         )
 
     async def case_status(self, case_id: int) -> str | None:
@@ -399,6 +564,7 @@ def build_timeline(
                 thread_id=row["thread_id"],
                 message_id=row["id"],
                 sender=body["from"]["email"],
+                sender_name=body["from"].get("name"),
                 recipients=[a["email"] for a in body["to"] + body["cc"]],
                 suspicious=row["suspicious"],
                 risk_reason=row["risk_reason"],
@@ -424,6 +590,8 @@ def build_timeline(
 def call_row(row: asyncpg.Record) -> CallRow:
     """A `model_calls` row for the case page."""
     return CallRow(
+        id=row["id"],
+        case_id=row["case_id"],
         purpose=row["purpose"],
         model=row["model"],
         prompt_tokens=row["prompt_tokens"],
@@ -433,4 +601,24 @@ def call_row(row: asyncpg.Record) -> CallRow:
         cost=call_cost(row["model"], row["prompt_tokens"], row["completion_tokens"]),
         request=row["request"],
         response=row["response"],
+    )
+
+
+def feed_call_row(row: asyncpg.Record) -> FeedRow:
+    """A model call (without its request) as a feed row."""
+    cost = call_cost(row["model"], row["prompt_tokens"], row["completion_tokens"])
+    return FeedRow(
+        at=row["created_at"],
+        case_id=row["case_id"],
+        group="model",
+        icon=":material/psychology:",
+        title=call_title(row["purpose"], row["response"], row["step"]),
+        detail=call_detail(
+            row["prompt_tokens"],
+            row["completion_tokens"],
+            row["latency_ms"],
+            cost,
+            row["error"],
+        ),
+        call_id=row["id"],
     )

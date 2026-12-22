@@ -1,4 +1,7 @@
-"""Thin client for the mailbox HTTP API (`openapi.json`); the only module that talks to it."""
+"""Thin client for the mailbox HTTP API (`openapi.json`); the only module that talks to it.
+
+Every message it reads or sends moves `seen_sim_time`, the sim clock of the log lines.
+"""
 
 import json
 import logging
@@ -10,6 +13,7 @@ from typing import Any, Self
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
+from dwelly.core.log import seen_sim_time
 from dwelly.mail.wire import (
     Contact,
     ContactList,
@@ -22,11 +26,22 @@ from dwelly.mail.wire import (
     SendMessage,
     Subscribed,
     Subscription,
+    parse_time,
 )
 
 logger = logging.getLogger(__name__)
 
 BODY_LIMIT = 2000
+# A request slower than this is logged as a warning; others only at DEBUG.
+SLOW_MS = 2000
+
+
+def note_sim_time(message: Message) -> None:
+    """Move the log lines' sim clock to `message.date`; a malformed date is only ignored (logging must not fail a call)."""
+    try:
+        seen_sim_time.advance(parse_time(message.date))
+    except ValueError:
+        logger.debug("message %s has a malformed date", message.id)
 
 
 class ApiError(Exception):
@@ -55,7 +70,7 @@ class ApiError(Exception):
 class MailboxApi:
     """Async client for the mailbox API; use as `async with MailboxApi(url, key) as api`.
 
-    Every failure surfaces as `ApiError`. Used by `MailboxSync` (and later the case agent's tools).
+    Every failure surfaces as `ApiError`. Used by `MailPoller` (and later the case agent's tools).
     Pass `session` to share one; otherwise the client opens and closes its own.
     """
 
@@ -102,7 +117,10 @@ class MailboxApi:
             "limit": limit,
         }
         status, data = await self.request("GET", "/messages", params=params)
-        return self.parse("GET /messages", MessageList, data, status)
+        page = self.parse("GET /messages", MessageList, data, status)
+        for message in page.messages:
+            note_sim_time(message)
+        return page
 
     async def list_messages(
         self, cursor: str | None = None
@@ -135,7 +153,9 @@ class MailboxApi:
         """`POST /messages`: sends real mail, not idempotent; a retry may send a second copy."""
         body = req.model_dump(by_alias=True, exclude_none=True, mode="json")
         status, data = await self.request("POST", "/messages", json_body=body)
-        return self.parse("POST /messages", Message, data, status)
+        message = self.parse("POST /messages", Message, data, status)
+        note_sim_time(message)
+        return message
 
     async def contacts(
         self, email: str | None = None, role: Role | None = None
@@ -209,7 +229,8 @@ class MailboxApi:
                 operation, None, "transport", type(error).__name__
             ) from error
         elapsed_ms = (time.perf_counter() - started) * 1000
-        logger.info("api %s -> %d in %.0fms", label, status, elapsed_ms)
+        level = logging.WARNING if elapsed_ms > SLOW_MS else logging.DEBUG
+        logger.log(level, "api %s -> %d in %.0fms", label, status, elapsed_ms)
         return status, self.decode(operation, status, text)
 
     def decode(self, operation: str, status: int, text: str) -> Any:

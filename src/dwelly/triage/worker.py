@@ -5,13 +5,16 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
 import asyncpg
 
-from dwelly.core.log import log_context
+from dwelly.core.log import event, log_context, shorten
 from dwelly.mail.api import MailboxApi
-from dwelly.mail.wire import Contact, Message
+from dwelly.mail.wire import Contact, Message, parse_time
 from dwelly.model.client import ModelClient
+from dwelly.policy import deadline
+from dwelly.store.records import CaseAction
 from dwelly.store.store import Store
 from dwelly.triage.classifier import TriageClassifier
 from dwelly.triage.decider import TriageDecision
@@ -29,6 +32,42 @@ DB_UNAVAILABLE = (
 )
 DIRECTORY_TTL_S = 300  # how long the fetched contact book is reused
 MAX_ATTEMPTS = 3  # failures on one email before it becomes an operator case
+
+
+def triage_lines(
+    message: Message, decision: TriageDecision, case_ids: list[int], sim: datetime
+) -> list[tuple[str, int | None, str]]:
+    """The log lines (kind, case, text) of one applied triage decision.
+
+    `case_ids` come back from `Store.apply_triage` in the order it applies the actions (new cases first).
+    """
+    sender = message.from_.name or message.from_.email
+    ordered = sorted(decision.actions, key=lambda a: a.case_id or 0)
+    lines = [
+        ("triage", case_id, action_text(action, sender, sim))
+        for action, case_id in zip(ordered, case_ids, strict=False)
+    ]
+    if decision.auto_reply and not decision.actions:
+        lines.append(("triage", None, f"auto-reply from {sender}, matched no case"))
+    if decision.suspicious:
+        single = case_ids[0] if len(case_ids) == 1 else None
+        reason = decision.risk_reason or "suspicious"
+        lines.append(("flagged", single, f"{sender}: {shorten(reason, 80)}"))
+    return lines
+
+
+def action_text(action: CaseAction, sender: str, sim: datetime) -> str:
+    """One triage action in words: a new case, mail joining a case, or an automatic reply."""
+    if action.kind == "note":
+        text = f"auto-reply from {sender}"
+    elif action.case_id is None:
+        due = deadline(sim, action.urgency).strftime("%H:%M")
+        text = f'new case "{shorten(action.title)}" · {action.urgency} · due {due}'
+    else:
+        text = f"mail from {sender} filed to the case"
+    if action.operator_reason:
+        text += f" · to a person: {shorten(action.operator_reason)}"
+    return text
 
 
 @dataclass(frozen=True)
@@ -136,7 +175,6 @@ class Triage:
         note = None
         if decision.auto_reply and not decision.actions:
             note = "automatic reply, matched no case"
-            logger.warning("triage: %s", note)
         case_ids = await self.store.apply_triage(
             message.id,
             decision.actions,
@@ -149,7 +187,9 @@ class Triage:
         if decision.record is not None:
             single = case_ids[0] if len(case_ids) == 1 else None
             await self.store.record_model_call(decision.record, case_id=single)
-        logger.info("triage: cases %s, auto_reply=%s", case_ids, decision.auto_reply)
+        sim = parse_time(message.date)
+        for kind, case_id, text in triage_lines(message, decision, case_ids, sim):
+            logger.info(text, extra=event(kind, case=case_id, sim=sim))
 
     async def count_failure(self, message: Message, error: Exception) -> None:
         """Count a failed attempt; on the last one make the operator case."""

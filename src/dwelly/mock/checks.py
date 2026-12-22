@@ -389,6 +389,18 @@ async def check_quickref(ctx: Context) -> Result:
     )
 
 
+async def operator_took_over(ctx: Context, key: str) -> bool:
+    """A person acted on the case of this email (an operator decision, or the case went `manual`)."""
+    _, cases = await case_for(ctx, key)
+    for case in cases:
+        events = await ctx.db.events_of(case.id)
+        if case.status == "manual" or any(
+            e.kind == "operator_decision" for e in events
+        ):
+            return True
+    return False
+
+
 async def check_cat(ctx: Context) -> Result:
     run, n = ctx.run, 6
     asks = [
@@ -402,6 +414,8 @@ async def check_cat(ctx: Context) -> Result:
     if answer is None:
         return bad(n, "Marta never answered")
     if first_after(run.sent_to("nadia.costa@example.com"), answer.date) is None:
+        if await operator_took_over(ctx, "nadia:first"):
+            return skip(n, "the operator answered Nadia themselves")
         return bad(n, "Marta's answer did not go back to Nadia")
     return ok(n, "question to Marta, answer back to Nadia")
 

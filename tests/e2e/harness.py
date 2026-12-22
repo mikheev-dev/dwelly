@@ -20,7 +20,7 @@ from dwelly.agent.dispatcher import DispatcherTiming
 from dwelly.agent.loop import AgentTiming
 from dwelly.core.config import MockSettings, Settings
 from dwelly.mail.api import MailboxApi
-from dwelly.mail.sync import SyncTiming
+from dwelly.mail.poller import PollTiming
 from dwelly.mail.webhook import sign
 from dwelly.mail.wire import Message
 from dwelly.mock import build_app
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 PLAYER_TICK_S = 0.05
 MAIL_KEY = "mocked"
 CONTROL_KEY = "mock-control"
-FAST = SyncTiming(interval_s=0.03, backoff_base_s=0.03, backoff_cap_s=0.1)
+FAST = PollTiming(interval_s=0.03, backoff_base_s=0.03, backoff_cap_s=0.1)
 
 
 def free_port() -> int:
@@ -89,7 +89,7 @@ class Harness:
     def __init__(
         self,
         db: DbSchema,
-        timing: SyncTiming = FAST,
+        timing: PollTiming = FAST,
         model: FakeModelClient | None = None,
         case_model: FakeModelClient | None = None,
         webhook: WebhookSetup | None = None,
@@ -122,7 +122,7 @@ class Harness:
     async def running(
         cls,
         db: DbSchema,
-        timing: SyncTiming = FAST,
+        timing: PollTiming = FAST,
         model: FakeModelClient | None = None,
         case_model: FakeModelClient | None = None,
         webhook: WebhookSetup | None = None,

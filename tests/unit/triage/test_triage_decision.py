@@ -166,7 +166,13 @@ def test_a_new_case_carries_party_property_and_summary() -> None:
     (action,) = decide(
         output(build_issue(summary="Door broken")), who=contact(PROP)
     ).actions
-    assert action.party == Party(SENDER, "tenant", "Aisha Rahman")
+    assert action.party is not None
+    assert (action.party.email, action.party.role, action.party.name) == (
+        SENDER,
+        "tenant",
+        "Aisha Rahman",
+    )
+    assert action.party.property_id == PROP  # the directory snapshot rides along
     assert action.property_id == PROP
     assert action.summary == "Door broken"
 
@@ -436,3 +442,33 @@ def test_no_such_hint_when_the_sender_is_the_named_contact() -> None:
         TriagePrompt(real, PETER, [], directory=[PETER]).messages()[-1]["content"]
     )
     assert "different address" not in user
+
+
+@pytest.mark.unit
+def test_party_from_contact_picks_the_named_or_only_property() -> None:
+    from dwelly.mail.wire import ApprovalLimit, Property
+
+    def prop(pid: str) -> Property:
+        return Property(
+            id=pid,
+            address=f"{pid} St",
+            approval_limit=ApprovalLimit(amount=150.5, currency="GBP"),
+        )
+
+    contact = Contact(
+        email="l@x.com",
+        name="L",
+        role="landlord",
+        phone="1",
+        properties=[prop("a")],
+        trades=[],
+    )
+    only = Party.from_contact(contact)
+    assert (only.property_id, only.address, only.approval_limit) == (
+        "a",
+        "a St",
+        "GBP 150.5",
+    )
+    contact.properties = [prop("a"), prop("b")]
+    assert Party.from_contact(contact).property_id is None
+    assert Party.from_contact(contact, "b").address == "b St"

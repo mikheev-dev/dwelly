@@ -11,7 +11,7 @@ import asyncio
 import logging
 
 from dwelly.agent.outbox import Outbox, inbound_mail
-from dwelly.core.log import log_context
+from dwelly.core.log import event, log_context
 from dwelly.policy import emergency_ack_text
 from dwelly.store.records import Party
 from dwelly.store.store import ACK_PURPOSE, Store
@@ -81,4 +81,12 @@ class EmergencyAcks:
             in_reply_to=reporter.id,
             extra={"purpose": ACK_PURPOSE},
         )
-        logger.info("acks: emergency acknowledgement: %s", result.text)
+        who = party.name or reporter.from_.name or party.email
+        if result.sent:
+            logger.info(
+                "%s: acknowledgement sent", who, extra=event("emergency", case=case_id)
+            )
+        else:
+            logger.warning(
+                "acks: emergency acknowledgement to %s: %s", who, result.text
+            )

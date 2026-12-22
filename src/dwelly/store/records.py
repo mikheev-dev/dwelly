@@ -2,19 +2,46 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from dwelly.mail.wire import Message
+from dwelly.mail.wire import Contact, Message
 from dwelly.model.client import CallRecord
 
 
 @dataclass(frozen=True)
 class Party:
-    """A person involved in a case; `role` and `name` are None for an unknown sender."""
+    """A person involved in a case; `role` and `name` are None for an unknown sender.
+
+    `phone`, `property_id`, `address` and `approval_limit` (text like "GBP 200") are the contact
+    directory's answer at the time the person joined the case; the cabinet shows them.
+    """
 
     email: str
     role: str | None = None
     name: str | None = None
+    phone: str | None = None
+    property_id: str | None = None
+    address: str | None = None
+    approval_limit: str | None = None
+
+    @classmethod
+    def from_contact(cls, contact: Contact, property_id: str | None = None) -> Self:
+        """A party with the directory snapshot; the property is `property_id` if the contact has it,
+        else the contact's only property (none when it is ambiguous)."""
+        props = contact.properties
+        chosen = next((p for p in props if p.id == property_id), None)
+        if chosen is None and len(props) == 1:
+            chosen = props[0]
+        limit = chosen.approval_limit if chosen else None
+        return cls(
+            contact.email,
+            contact.role,
+            contact.name,
+            contact.phone,
+            chosen.id if chosen else None,
+            chosen.address if chosen else None,
+            f"{limit.currency} {limit.amount:g}" if limit else None,
+        )
 
 
 @dataclass(frozen=True)

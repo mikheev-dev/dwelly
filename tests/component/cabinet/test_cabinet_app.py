@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from dwelly.cabinet.view import md
 from tests.db.store.test_store import make_message
 from tests.support import DbSchema
 
@@ -55,7 +56,22 @@ def open_case(app: AppTest, case_id: int) -> AppTest:
 
 
 def shown(app: AppTest) -> str:
+    """Plain text elements (where email and model text must appear literally)."""
     return "\n".join(str(element.value) for element in app.text)
+
+
+def everything(app: AppTest) -> str:
+    """Every text-like element, markdown escapes removed (for our own words and notices)."""
+    parts = [
+        *app.text,
+        *app.markdown,
+        *app.caption,
+        *app.success,
+        *app.error,
+        *app.warning,
+        *app.info,
+    ]
+    return "\n".join(str(e.value) for e in parts).replace("\\", "")
 
 
 @pytest.mark.component
@@ -66,8 +82,8 @@ def test_overview_banner_lists_the_case_needing_a_person(
     app = run_app(db, monkeypatch)
     assert not app.exception
     assert "Needs a person (1)" in [s.value for s in app.subheader]
-    assert "Flood in flat 3" in shown(app)
-    assert "gas smell reported" in shown(app)
+    assert "Flood in flat 3" in everything(app)
+    assert "Gas smell reported" in everything(app)  # the reason, in plain words
 
 
 @pytest.mark.component
@@ -88,7 +104,7 @@ def test_approve_button_writes_the_decision_event(
 ) -> None:
     case_id = asyncio.run(seed(db))
     app = open_case(run_app(db, monkeypatch), case_id)
-    app.text_area(key="decision_text").input("agreed by phone")
+    app.text_input(key="text_approve").input("agreed by phone")
     app.button(key="approve").click()
     app.run()
     assert not app.exception
@@ -218,7 +234,11 @@ def test_each_decision_button_writes_its_event(
 ) -> None:
     case_id = asyncio.run(seed(db))
     app = open_case(run_app(db, monkeypatch), case_id)
-    app.text_area(key="decision_text").input(text)
+    field = f"text_{button}"
+    if button in ("send_text", "instruction"):
+        app.text_area(key=field).input(text)
+    else:
+        app.text_input(key=field).input(text)
     app.button(key=button).click()
     app.run()
     assert not app.exception
@@ -235,7 +255,7 @@ def test_decision_on_an_agent_case_keeps_its_status(
 ) -> None:
     case_id = asyncio.run(seed(db, status=status))
     app = open_case(run_app(db, monkeypatch), case_id)
-    app.text_area(key="decision_text").input("go on")
+    app.text_area(key="text_instruction").input("go on")
     app.button(key="instruction").click()
     app.run()
     assert asyncio.run(status_of(db, case_id)) == status
@@ -251,7 +271,7 @@ def test_empty_text_decision_shows_a_notice_and_writes_nothing(
     app.button(key="send_text").click()
     app.run()
     assert not app.exception
-    assert "text" in shown(app)
+    assert "needs text" in everything(app)
     assert not any(
         e[0] == "operator_decision" for e in asyncio.run(events_of(db, case_id))
     )
@@ -271,7 +291,7 @@ def test_manual_case_offers_only_return_and_close(
         "instruction",
         "take_over",
     }
-    app.text_area(key="decision_text").input("solved by phone")
+    app.text_input(key="text_close_manual").input("solved by phone")
     app.button(key="close").click()
     app.run()
     assert not app.exception
@@ -309,7 +329,7 @@ def test_a_failed_callback_is_a_notice_not_a_traceback(
     app.button(key="take_over").click()
     app.run()
     assert not app.exception
-    assert "closed" in shown(app)
+    assert "closed" in everything(app)
 
 
 @pytest.mark.component
@@ -318,13 +338,13 @@ def test_decision_text_is_cleared_when_another_case_is_opened(
 ) -> None:
     first = asyncio.run(seed(db))
     app = open_case(run_app(db, monkeypatch), first)
-    app.text_area(key="decision_text").input("meant for the first case")
+    app.text_area(key="text_instruction").input("meant for the first case")
     app.run()
     app.button(key="back").click()
     app.run()
     app.button(key=f"open_{first}").click()
     app.run()
-    assert app.text_area(key="decision_text").value == ""
+    assert app.text_area(key="text_instruction").value == ""
 
 
 @pytest.mark.component
@@ -352,13 +372,13 @@ def test_model_calls_load_on_demand_and_are_shown_literally(
 
     asyncio.run(add_call())
     app = open_case(run_app(db, monkeypatch), case_id)
-    assert not any("case  anthropic" in str(t.value) for t in app.text)
-    assert HOSTILE in shown(app)  # event text, literal
+    assert "anthropic" not in everything(app)
+    assert md(HOSTILE) in "\n".join(c.value for c in app.caption)  # event text, escaped
     app.toggle(key="show_calls").set_value(True)
     app.run()
     assert not app.exception
-    assert any("anthropic/claude-sonnet-5.5" in str(t.value) for t in app.text)
-    assert all("<script>" not in m.value for m in app.markdown)
+    assert "anthropic/claude-sonnet-5.5" in everything(app)
+    assert all("<script>" not in m.value for m in [*app.markdown, *app.caption])
     assert any("alert(1)" in c.value for c in app.code)
 
 
@@ -374,4 +394,39 @@ def test_pending_quote_shows_as_approval_state(
 
     asyncio.run(quote())
     app = run_app(db, monkeypatch)
-    assert "Approval of £290" in shown(app)
+    assert "Approval of £290" in everything(app)
+
+
+@pytest.mark.component
+def test_live_page_shows_the_strip_and_the_feed_and_opens_a_prompt(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dwelly.model.client import CallRecord
+
+    case_id = asyncio.run(seed(db))
+
+    async def activity() -> None:
+        async with db.store() as store:
+            request = {"messages": [{"role": "user", "content": HOSTILE}]}
+            await store.record_model_call(
+                CallRecord("c1", "case_agent", "m", request, {}, 5, 2, 9),
+                case_id,
+                run_id="run_1",
+            )
+            await store.record_tool_call(
+                case_id, "send_email", "to=a", False, "Refused: x"
+            )
+
+    asyncio.run(activity())
+    app = run_app(db, monkeypatch)
+    app.session_state["page"] = "live"
+    app.run()
+    assert not app.exception
+    labels = [m.label for m in app.metric]
+    assert "Mail waiting for triage" in labels
+    assert "Refused: send email" in everything(app)
+    (prompt,) = [b for b in app.button if b.key and b.key.startswith("call_")]
+    prompt.click()
+    app.run()
+    assert not app.exception
+    assert any(HOSTILE in c.value for c in app.code)  # the prompt, literal

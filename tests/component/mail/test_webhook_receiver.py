@@ -1,18 +1,22 @@
 """The agent's webhook route: signature check, answers, wake."""
 
+import asyncio
 import json
+from typing import Any
 
-from aiohttp import web
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from dwelly.mail.api import ApiError
+from dwelly.mail.poller import PollTiming
 from dwelly.mail.webhook import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
     WEBHOOK_PATH,
     WebhookReceiver,
-    discover_tunnel_url,
     sign,
 )
+from dwelly.mail.wire import PingResult, Subscribed, Subscription
 
 SECRET = "whsec_test"
 
@@ -75,27 +79,111 @@ async def test_before_registration_ping_passes_and_mail_event_is_retried() -> No
 async def test_garbage_body_is_400() -> None:
     receiver = WebhookReceiver(lambda: None)
     receiver.secret = SECRET
-    assert await post(receiver, b"nope", {}) == 400
+    assert await post(receiver, b"nope", signed(b"nope")) == 400
 
 
-async def test_tunnel_hostname_is_read_from_the_metrics_endpoint() -> None:
-    answers = [
-        web.json_response({"hostname": ""}),
-        web.json_response({"hostname": "a-b.trycloudflare.com"}),
-    ]
-
-    async def quicktunnel(request: web.Request) -> web.Response:
-        return answers.pop(0)
-
-    app = web.Application()
-    app.add_routes([web.get("/quicktunnel", quicktunnel)])
-    async with TestServer(app) as server:
-        url = await discover_tunnel_url(f"http://127.0.0.1:{server.port}", delay_s=0.01)
-    assert url == "https://a-b.trycloudflare.com/webhooks/mail"
+async def test_an_unknown_event_type_is_200_and_wakes_nothing() -> None:
+    woken: list[bool] = []
+    receiver = WebhookReceiver(lambda: woken.append(True))
+    receiver.secret = SECRET
+    body = event("message.deleted")
+    assert await post(receiver, body, signed(body)) == 200
+    assert woken == []
 
 
-async def test_unreachable_metrics_give_none() -> None:
-    assert (
-        await discover_tunnel_url("http://127.0.0.1:9", attempts=2, delay_s=0.01)
-        is None
+async def test_a_bad_signature_is_401_even_when_the_body_is_garbage() -> None:
+    receiver = WebhookReceiver(lambda: None)
+    receiver.secret = SECRET
+    assert await post(receiver, b"nope", {}) == 401  # signature first, parse after
+
+
+URL = "http://agent:8091/webhooks/mail"
+
+
+def subscription(url: str = URL, secret: str = "whsec_1") -> Subscription:
+    return Subscription(
+        id="sub_1", url=url, secret=secret, created_at="2026-04-13T09:00:00.000Z"
     )
+
+
+class FakeSubscriptions:
+    """Stands in for `MailboxApi`'s subscription calls; `failures` are raised first, in order."""
+
+    def __init__(
+        self,
+        current: Subscription | None = None,
+        failures: list[ApiError] | None = None,
+    ) -> None:
+        self.current = current
+        self.failures = failures or []
+        self.posted: list[str] = []
+
+    async def current_subscription(self) -> Subscription | None:
+        if self.failures:
+            raise self.failures.pop(0)
+        return self.current
+
+    async def subscribe(self, url: str) -> Subscribed:
+        self.posted.append(url)
+        self.current = subscription(url, f"whsec_new{len(self.posted)}")
+        return Subscribed(
+            subscription=self.current,
+            ping=PingResult(delivered=True, http_status=200, error=None),
+        )
+
+
+def api_error(status: int | None) -> ApiError:
+    return ApiError("GET /subscriptions", status, "unavailable", "scripted")
+
+
+async def test_register_reuses_a_subscription_with_the_same_url() -> None:
+    api: Any = FakeSubscriptions(current=subscription())
+    receiver = WebhookReceiver(lambda: None)
+    assert await receiver.register(api, URL)
+    assert receiver.secret == "whsec_1"
+    assert api.posted == []
+
+
+async def test_register_makes_a_new_subscription_for_a_new_url() -> None:
+    api: Any = FakeSubscriptions(current=subscription("http://old/webhooks/mail"))
+    receiver = WebhookReceiver(lambda: None)
+    assert await receiver.register(api, URL)
+    assert api.posted == [URL]
+    assert receiver.secret == "whsec_new1"
+
+
+async def test_register_returns_false_on_an_api_error_and_never_raises() -> None:
+    api: Any = FakeSubscriptions(failures=[api_error(503)])
+    receiver = WebhookReceiver(lambda: None)
+    assert not await receiver.register(api, URL)
+    assert receiver.secret is None
+
+
+async def test_run_retries_registration_after_an_api_error() -> None:
+    api: Any = FakeSubscriptions(failures=[api_error(503), api_error(None)])
+    receiver = WebhookReceiver(lambda: None)
+    timing = PollTiming(backoff_base_s=0.01, backoff_cap_s=0.02)
+    task = asyncio.create_task(receiver.run(api, URL, 0, timing))
+    try:
+        async with asyncio.timeout(2):
+            while receiver.secret is None:
+                await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+    assert api.failures == []  # both failures were met, then it worked
+    assert api.posted == [URL]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_run_does_not_retry_a_rejected_key(status: int) -> None:
+    api: Any = FakeSubscriptions(failures=[api_error(status)])
+    receiver = WebhookReceiver(lambda: None)
+    timing = PollTiming(backoff_base_s=0.01, backoff_cap_s=0.02)
+    task = asyncio.create_task(receiver.run(api, URL, 0, timing))
+    try:
+        await asyncio.sleep(0.15)
+        assert not task.done()  # the route stays up
+        assert receiver.secret is None
+        assert api.posted == []
+    finally:
+        task.cancel()

@@ -22,6 +22,12 @@ LogLevel = Annotated[
 ]
 
 
+LogFormat = Annotated[
+    Literal["pretty", "plain"],
+    Field(validation_alias="LOG_FORMAT", description="pretty or plain"),
+]
+
+
 class ConfigError(Exception):
     """An environment variable is missing or invalid."""
 
@@ -74,15 +80,14 @@ class EnvSettings(BaseSettings):
         return "; ".join(problems)
 
 
-class Settings(EnvSettings):
-    """Settings of the agent (names from the brief); built by `Settings.load()` in `main()`."""
+class ApiSettings(EnvSettings):
+    """The mailbox server, the models and the webhook URL (names from the brief).
+
+    Enough for `dwelly check`, which needs no database; `Settings` (the agent) adds the rest.
+    """
 
     base_url: Annotated[str, Field(min_length=1, description="a URL")]
     api_key: Annotated[SecretStr, Field(min_length=1, description="a non-empty key")]
-    # Holds the database password, hence a secret.
-    database_url: Annotated[
-        SecretStr, Field(min_length=1, description="a PostgreSQL URL")
-    ]
     # The model for `Triage`; any id the model server accepts (the mock lists them).
     triage_model: Annotated[str, Field(min_length=1, description="a model id")] = (
         "anthropic/claude-haiku-5.5"
@@ -98,17 +103,8 @@ class Settings(EnvSettings):
     # Where the mailbox server reaches this agent, e.g. `https://<tunnel>/webhooks/mail`.
     # Unset or empty: no webhook, polling only.
     webhook_url: Annotated[str | None, Field(description="a URL")] = None
-    # Optional helper for `compose.live.yaml`: the cloudflared metrics URL (`http://cloudflared:2000`).
-    # Used only when `WEBHOOK_URL` is empty; asks it for the quick tunnel's hostname.
-    tunnel_metrics_url: Annotated[str | None, Field(description="a URL")] = None
-    # The port the agent's own HTTP server (the webhook route) listens on.
-    webhook_port: Annotated[
-        int, Field(ge=0, le=65535, description="an integer from 0 to 65535")
-    ] = 8091
-    state_dir: StateDir = Path(".state")
-    log_level: LogLevel = "INFO"
 
-    @field_validator("webhook_url", "tunnel_metrics_url")
+    @field_validator("webhook_url")
     @classmethod
     def empty_url_is_none(cls, value: str | None) -> str | None:
         """Compose passes `WEBHOOK_URL=` when `.env` does not set it: that means "not set"."""
@@ -119,6 +115,34 @@ class Settings(EnvSettings):
     def strip_trailing_slash(cls, value: str) -> str:
         """Paths are appended to `base_url`, so it must not end with `/`."""
         return value.rstrip("/")
+
+    def models(self) -> dict[str, str]:
+        """The configured model ids by their environment variable."""
+        return {
+            "TRIAGE_MODEL": self.triage_model,
+            "CASE_MODEL": self.case_model,
+            "JUDGE_MODEL": self.judge_model,
+        }
+
+
+class Settings(ApiSettings):
+    """Settings of the agent; built by `Settings.load()` in `main()`."""
+
+    # Holds the database password, hence a secret.
+    database_url: Annotated[
+        SecretStr, Field(min_length=1, description="a PostgreSQL URL")
+    ]
+    # The port the agent's own HTTP server (the webhook route) listens on.
+    webhook_port: Annotated[
+        int, Field(ge=0, le=65535, description="an integer from 0 to 65535")
+    ] = 8091
+    state_dir: StateDir = Path(".state")
+    log_level: LogLevel = "INFO"
+    log_format: LogFormat = "pretty"
+    # Print each email's text under its `mail in` / `sent` log line.
+    log_mail_body: Annotated[
+        bool, Field(validation_alias="LOG_MAIL_BODY", description="true or false")
+    ] = True
 
 
 class MockSettings(EnvSettings):
@@ -141,6 +165,7 @@ class MockSettings(EnvSettings):
     ] = datetime(2026, 4, 13, 9, 0, tzinfo=UTC)
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
+    log_format: LogFormat = "pretty"
     max_usd: Annotated[
         float, Field(gt=0, allow_inf_nan=False, description="a positive number")
     ] = 5.0

@@ -22,6 +22,8 @@ from dwelly.store.store import URGENCIES
 T0 = datetime(2026, 4, 13, 9, 2, tzinfo=UTC)
 A = "aisha@example.com"
 B = "peter@example.com"
+# The pinned value is in `test_reply_hours_per_urgency`; the deadline tests follow it.
+URGENT_HOURS = REPLY_HOURS[Urgency.URGENT]
 
 
 def inbound(party: str, minutes: int) -> Mail:
@@ -55,17 +57,19 @@ def test_more_urgent_picks_the_higher_urgency() -> None:
 
 def test_case_deadline_uses_the_oldest_unanswered_mail_of_the_case() -> None:
     mails = [inbound(A, 30), inbound(B, 0)]
-    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=4)
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=URGENT_HOURS)
 
 
 def test_case_deadline_oldest_unanswered_message_of_one_party_counts() -> None:
     mails = [inbound(A, 0), inbound(A, 60)]
-    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=4)
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=URGENT_HOURS)
 
 
 def test_a_reply_resets_only_that_partys_clock() -> None:
     mails = [inbound(A, 0), inbound(B, 30), outbound(A, 60)]
-    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(minutes=30, hours=4)
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(
+        minutes=30, hours=URGENT_HOURS
+    )
 
 
 def test_a_new_mail_after_a_reply_starts_a_new_clock() -> None:
@@ -111,7 +115,8 @@ def test_rules_text_contains_every_rule() -> None:
     text = rules_text()
     for urgency in Urgency:
         assert urgency.value in text
-    assert "4 hours" in text and "24 hours" in text
+    assert f"Reply within {URGENT_HOURS} hours" in text
+    assert f"Reply within {REPLY_HOURS[Urgency.ROUTINE]} hours" in text
     for topic in HANDOVER_TOPICS:
         assert topic.value in text
     assert "personal data" in text.lower()

@@ -67,6 +67,11 @@ def cost_usd(upstream_model: str, prompt_tokens: int, completion_tokens: int) ->
     return (prompt_tokens * price_in + completion_tokens * price_out) / 1_000_000
 
 
+def call_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimated USD of one call by its allowed id (other ids are priced as Haiku, as the mock serves them)."""
+    return cost_usd(MAPPED_MODELS.get(model, HAIKU), prompt_tokens, completion_tokens)
+
+
 @dataclass(frozen=True)
 class Usage:
     """Token counts of one upstream answer."""

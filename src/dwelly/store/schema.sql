@@ -123,3 +123,10 @@ ALTER TABLE cases ADD COLUMN IF NOT EXISTS waiting_party text;
 ALTER TABLE cases ADD COLUMN IF NOT EXISTS waiting_since timestamptz;
 ALTER TABLE cases ADD COLUMN IF NOT EXISTS run_failures integer NOT NULL DEFAULT 0;
 ALTER TABLE cases ADD COLUMN IF NOT EXISTS retry_after timestamptz;
+
+-- Phase 6d: what the contact directory said about a party when it joined the case (the cabinet
+-- shows it; the directory itself lives in the mail API). NULL for an unknown address.
+ALTER TABLE case_parties ADD COLUMN IF NOT EXISTS phone text;
+ALTER TABLE case_parties ADD COLUMN IF NOT EXISTS property_id text;
+ALTER TABLE case_parties ADD COLUMN IF NOT EXISTS address text;
+ALTER TABLE case_parties ADD COLUMN IF NOT EXISTS approval_limit text;

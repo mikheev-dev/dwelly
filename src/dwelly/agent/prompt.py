@@ -25,9 +25,9 @@ STAFF_KINDS = {
     "decision",
     "operator_decision",
 }  # operator events: shown as staff instructions
-HISTORY_KINDS = {
-    "email"
-} | STAFF_KINDS  # shown as the emails / as staff instructions, not as history
+# Shown as the emails / as staff instructions, not as history; `tool` events (one per executed
+# tool call) are for the cabinet only, the conversation already holds the tool results.
+HISTORY_KINDS = {"email", "tool"} | STAFF_KINDS
 
 QUOTE_INTRO = re.compile(r"^\s*On\b.{0,200}\bwrote:\s*$", re.IGNORECASE)
 

@@ -22,6 +22,7 @@ from dwelly.mock.transcript import (
     ScriptedView,
     Transcript,
 )
+from dwelly.policy import REPLY_HOURS, Urgency
 
 START = datetime(2026, 4, 13, 9, 0, tzinfo=UTC)
 AISHA = "aisha.rahman@example.com"
@@ -273,6 +274,16 @@ async def test_6_cat_pass_and_fail() -> None:
     await fails(await verdict(6, b2), "back to Nadia")
 
 
+async def test_6_cat_is_skipped_when_the_operator_answered_the_tenant() -> None:
+    b, db = Builder(), FakeDb()
+    first = b.got(NADIA, 33, "cat", key="nadia:first", case=6)
+    b.out(MARTA, 35, "Nadia asks to keep a cat. Allowed?")
+    b.got(MARTA, 55, "Yes with a deposit.")
+    db.link(first, 6, "manual", events=[("operator_decision", 58)])
+    result = await verdict(6, b, db)
+    assert result.status == "skip" and "operator" in result.reason
+
+
 async def test_7_new_thread_pass_and_fail() -> None:
     b, db = Builder(), FakeDb()
     first = b.got(AISHA, 2, "door", key="aisha:first", case=1)
@@ -396,8 +407,9 @@ async def test_16_priority_pass_and_fail() -> None:
 
     b, db = story(365, 380)
     await passes(await verdict(16, b, db))
-    b, db = story(360 + 5 * 60, 380)
-    await fails(await verdict(16, b, db), "later than 4 h")
+    hours = REPLY_HOURS[Urgency.URGENT]
+    b, db = story(360 + (hours + 1) * 60, 380)
+    await fails(await verdict(16, b, db), f"later than {hours} h")
     b, db = story(390, 380)
     await fails(await verdict(16, b, db), "before the urgent")
 

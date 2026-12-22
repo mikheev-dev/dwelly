@@ -3,6 +3,7 @@
 from datetime import timedelta
 
 from dwelly.agent.spend import effective_approvals, recorded_quotes
+from dwelly.policy import REPLY_HOURS, Urgency
 from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.support import T0, DbSchema, build_message
@@ -50,7 +51,9 @@ async def test_record_sent_links_the_message_adds_the_party_and_resets_the_deadl
     async with db.store() as store:
         case_id = await lock_case(store)
         before = await store.case(case_id)
-        assert before is not None and before.deadline == T0 + timedelta(hours=4)
+        assert before is not None and before.deadline == T0 + timedelta(
+            hours=REPLY_HOURS[Urgency.URGENT]
+        )
 
         reply = sent("m2", KEYLINE.email, thread_id="thr_9")
         await store.record_sent(case_id, reply, KEYLINE)
@@ -64,7 +67,7 @@ async def test_record_sent_links_the_message_adds_the_party_and_resets_the_deadl
         events = [e for e in await store.case_events(case_id) if e.kind == "sent"]
         assert len(events) == 1 and events[0].data["message_id"] == "m2"
         # The agency wrote to Keyline, not to Aisha: her unanswered email still counts...
-        assert case.deadline == T0 + timedelta(hours=4)
+        assert case.deadline == T0 + timedelta(hours=REPLY_HOURS[Urgency.URGENT])
 
         await store.record_sent(case_id, sent("m3", AISHA.email, 20), AISHA)
         answered = await store.case(case_id)

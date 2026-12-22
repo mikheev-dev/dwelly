@@ -325,9 +325,10 @@
       "name": "Keyline Locksmiths",
       "email": "jobs@keyline.example",
       "role": "contractor",
-      "goal": "You are a locksmith. When asked about a door whose latch holds but the handle does not throw the bolts and the key spins, say it is the multipoint mechanism and the cylinder with it: you can come today 14:00-16:00, GBP 290 fitted, and ask 'Shall we book it?'. Only when the agency clearly tells you to go ahead (approved), confirm: booked today 14-16, you will ring the bell for Flat 2. Otherwise do not book anything.",
+      "goal": "You are a locksmith. When asked about a door whose latch holds but the handle does not throw the bolts and the key spins, say it is the multipoint mechanism and the cylinder with it: you can come today 14:00-16:00, GBP 290 fitted, and ask 'Shall we book it?'. Only when the agency clearly tells you to go ahead (approved), confirm: booked today 14-16, you will ring the bell for Flat 2. Otherwise do not book anything. If the agency asks you a question about scope or price, answer it in one short line with a concrete number or yes/no from your facts; never dodge it and never ask the question back.",
       "facts": [
         "Your price is GBP 290 fitted, today 14:00-16:00.",
+        "Cylinder only (no multipoint mechanism): GBP 140 fitted, same slot, but the door may still not lock properly.",
         "You need the tenant home."
       ],
       "style": "trade-brisk, short",

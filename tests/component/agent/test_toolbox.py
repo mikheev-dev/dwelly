@@ -17,8 +17,13 @@ from openai import OpenAIError
 from openai.types.chat import ParsedFunctionToolCall
 from openai.types.chat.parsed_function_tool_call import ParsedFunction
 
+from dwelly.agent.judge import APPROVAL_PURPOSE as APPROVAL_JUDGE
 from dwelly.agent.judge import PURPOSE as JUDGE
-from dwelly.agent.judge import ContractorJudge, JudgeVerdict
+from dwelly.agent.judge import (
+    ApprovalVerdict,
+    ContractorJudge,
+    JudgeVerdict,
+)
 from dwelly.agent.spend import effective_approvals, recorded_quotes
 from dwelly.agent.toolbox import Toolbox
 from dwelly.agent.tools import (
@@ -31,6 +36,7 @@ from dwelly.agent.tools import (
     RecordApproval,
     RecordQuote,
     SendEmail,
+    ToolResult,
     WaitFor,
 )
 from dwelly.core.config import MockSettings
@@ -819,7 +825,7 @@ async def emergency_case(h: Lab) -> None:
     assert case is not None and case.urgency == "emergency"
 
 
-async def test_an_emergency_needs_the_operators_instruction_then_no_quote(
+async def test_an_emergency_needs_the_operators_approve_then_no_quote(
     db: DbSchema,
 ) -> None:
     async with lab(db) as h:
@@ -835,6 +841,12 @@ async def test_an_emergency_needs_the_operators_instruction_then_no_quote(
             "operator_decision",
             "Send Keyline now.",
             {"kind": "instruction"},
+        )
+        refused(
+            await tools.run_parsed(go), "price first"
+        )  # an instruction is not enough
+        await h.store.add_event(
+            h.case_id, "operator_decision", "Approved.", {"kind": "approve"}
         )
         result = await tools.run_parsed(go)
         assert result.ok, result.text
@@ -883,7 +895,7 @@ async def test_the_judge_lets_a_question_through_and_never_judges_other_people(
         assert told.ok and len(model.calls) == 1  # only the contractor's email
 
 
-async def test_a_failing_judge_lets_the_email_through_and_logs(
+async def test_a_failing_judge_refuses_the_email_and_says_what_to_do(
     db: DbSchema, caplog: pytest.LogCaptureFixture
 ) -> None:
     for error in (ModelError(JUDGE, "no content"), OpenAIError("connection lost")):
@@ -891,11 +903,69 @@ async def test_a_failing_judge_lets_the_email_through_and_logs(
             judge, _ = judge_with(error)
             tools = h.toolbox(judge=judge)
             await tools.run_parsed(ListContractors(trade="locks"))
-            sent = await tools.run_parsed(
+            result = await tools.run_parsed(
                 SendEmail(to=KEYLINE, text="Can you attend?", subject="Door")
             )
-            assert sent.ok, sent.text
+            refused(result, "could not check", "authorise_work", "try again")
+            assert tools.sent == 0
+            assert (await h.api.list_page(direction="outbound")).messages == []
             assert "judge failed" in caplog.text
+
+
+async def test_the_gate_is_checked_again_after_the_judge_right_before_sending(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        judge, _ = judge_with(JudgeVerdict(authorises=False, reason="A question."))
+        tools = h.toolbox(judge=judge)
+        await tools.run_parsed(ListContractors(trade="locks"))
+        calls: list[str] = []
+
+        async def news_arrived() -> ToolResult | None:
+            calls.append("recheck")
+            return ToolResult("New mail arrived; read it first.", ok=False)
+
+        tools.recheck = news_arrived
+        result = await tools.run_parsed(
+            SendEmail(to=KEYLINE, text="Can you attend?", subject="Door")
+        )
+        refused(result, "read it first")
+        assert calls == ["recheck"] and tools.sent == 0
+        assert (await h.api.list_page(direction="outbound")).messages == []
+
+
+def approval_judge_with(*replies: object) -> tuple[ContractorJudge, FakeModelClient]:
+    model = FakeModelClient({APPROVAL_JUDGE: list(replies)})
+    return ContractorJudge(model), model  # type: ignore[arg-type]
+
+
+async def approval_setup(h: Lab) -> Message:
+    """A £240 quote recorded; Peter's reply (the possible approval) is in the case."""
+    await quoted_case(h)
+    return await h.inbound(PETER, "No, I do not approve that price.")
+
+
+async def test_record_approval_is_checked_by_the_judge_and_fails_closed(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        reply = await approval_setup(h)
+        go = RecordApproval(message_id=reply.id, amount=240)
+
+        judge, model = approval_judge_with(
+            ApprovalVerdict(approves=False, reason="A refusal.")
+        )
+        refused(await h.toolbox("r2", judge=judge).run_parsed(go), "refusal")
+        assert len(model.calls) == 1
+
+        judge, _ = approval_judge_with(ModelError(APPROVAL_JUDGE, "no content"))
+        refused(await h.toolbox("r3", judge=judge).run_parsed(go), "could not check")
+        assert effective_approvals(await h.store.case_events(h.case_id)) == []
+
+        judge, _ = approval_judge_with(ApprovalVerdict(approves=True, reason="Agrees."))
+        ok = await h.toolbox("r4", judge=judge).run_parsed(go)
+        assert ok.ok, ok.text
+        assert len(effective_approvals(await h.store.case_events(h.case_id))) == 1
 
 
 async def test_the_judge_is_not_asked_once_the_work_is_authorised(db: DbSchema) -> None:

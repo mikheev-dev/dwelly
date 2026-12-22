@@ -56,6 +56,10 @@ CHASE_AFTER: dict[Urgency, int] = {
     Urgency.ROUTINE: 12,
 }
 
+# The silence that gives up: on this many `no_reply` events of one wait the case goes to a person
+# ("call them or find another contractor") instead of another run (phase 6e).
+MAX_SILENCES = 3
+
 # Topics that go to a person whatever the urgency.
 HANDOVER_TOPICS = frozenset(
     {Topic.LEGAL, Topic.AGENCY_COMPLAINT, Topic.PAYMENT_DISPUTE}
@@ -145,7 +149,8 @@ def agent_rules_text() -> str:
         "landlord's approval, recorded from the landlord's own verified address, covering the "
         "quote; only then is the work authorised. An operator 'approve' decision in the staff "
         "instructions counts as the landlord's written approval: record it if needed and "
-        "authorise the work; do not ask the landlord again.\n"
+        "authorise the work; do not ask the landlord again. Only in an emergency does such an "
+        "'approve' also allow authorise_work without a quote; a plain staff instruction does not.\n"
         "- No price yet: ask the contractor for the price and record_quote before "
         "authorise_work.\n"
         "- A new contractor gets a new email with a subject, not a reply in another person's "

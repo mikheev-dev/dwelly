@@ -70,6 +70,11 @@ class ModelClient:
         """Close the HTTP client."""
         await self.client.close()
 
+    async def list_models(self) -> list[str]:
+        """`GET /v1/models`: the model ids the key accepts (used by `dwelly check`)."""
+        page = await self.client.models.list()
+        return [model.id for model in page.data]
+
     async def json[T: BaseModel](
         self, purpose: str, output: type[T], messages: Messages
     ) -> tuple[T, CallRecord]:
@@ -129,7 +134,7 @@ class ModelClient:
             raise ModelError(purpose, invalid, record) from None
         record = self.record_of(purpose, raw, completion.usage, latency_ms)
         with log_context(call_id=record.call_id):
-            logger.info(
+            logger.debug(
                 "model %s model=%s tokens=%d/%d in %dms",
                 purpose,
                 self.model,

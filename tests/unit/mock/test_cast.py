@@ -101,3 +101,13 @@ def test_mock_mode_defaults_to_off() -> None:
         MockSettings(ANTHROPIC_API_KEY="unused", scenario_mode="stress").scenario_mode
         == "stress"
     )
+
+
+async def test_the_keyline_persona_answers_scope_and_price_questions_concretely() -> (
+    None
+):
+    scenario = await load_scenario()
+    keyline = next(p for p in scenario.personas if p.id == "keyline")
+    facts = " ".join(keyline.facts).lower()
+    assert "cylinder only" in facts and "gbp" in facts
+    assert "answer" in keyline.goal.lower() and "question" in keyline.goal.lower()

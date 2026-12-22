@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from dwelly.agent.prompt import strip_quoted
+from dwelly.core.log import event, shorten
 from dwelly.mail.api import ApiError, MailboxApi
 from dwelly.mail.wire import Message, SendMessage
 from dwelly.store.records import CaseMail, Party
@@ -85,7 +87,10 @@ class Outbox:
             return await self.handle_send_error(case_id, send_seq, error)
         await self.store.record_sent(case_id, message, to, send_seq)
         logger.info(
-            "outbox: sent %s to %s in %s", message.id, to.email, message.thread_id
+            '→ %s "%s"',
+            to.name or to.email,
+            shorten(message.subject, 40),
+            extra=event("sent", case=case_id, body=strip_quoted(message.text)),
         )
         return SendResult(
             "sent",

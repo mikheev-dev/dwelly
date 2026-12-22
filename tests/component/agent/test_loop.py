@@ -4,8 +4,10 @@ Each test is one run of one case: the lock case from Aisha's first email.
 """
 
 import asyncio
+import logging
 from typing import Any
 
+import pytest
 from openai.types.chat import ParsedChatCompletionMessage
 
 from dwelly.agent.judge import PURPOSE as JUDGE
@@ -20,6 +22,7 @@ from dwelly.agent.tools import (
     SendEmail,
     WaitFor,
 )
+from dwelly.core.log import ReadableFormatter
 from dwelly.mail.wire import Message
 from dwelly.model.client import CallRecord, ModelError
 from dwelly.model.fakes import FakeModelClient
@@ -99,6 +102,51 @@ async def test_a_run_ends_on_a_terminal_tool_and_records_every_call(
         assert "Keyline" in second[3]["content"]
         sent = (await h.api.list_page(direction="outbound")).messages
         assert [(m.to[0].email, m.text) for m in sent] == [(AISHA, "We are on it.")]
+
+
+async def test_a_run_reads_as_plain_info_lines_in_order(
+    db: DbSchema, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with lab(db) as h:
+        agent, _ = agent_for(
+            h,
+            tool_message(FindContact(email=KEYLINE)),
+            tool_message(
+                SendEmail(to=AISHA, text="We are on it.", in_reply_to=h.first.id)
+            ),
+            wait_for_aisha(),
+        )
+        await agent.run(h.case_id, "run-1")
+    formatter = ReadableFormatter("plain")
+    lines = [
+        line[6:]  # without the sim time
+        for r in caplog.records
+        if r.levelno >= logging.INFO
+        and r.name.startswith("dwelly.")
+        and not r.name.startswith("dwelly.mock")
+        for line in formatter.format(r).split("\n")
+    ]
+    case = f"#{h.case_id}".ljust(4)
+    assert [" ".join(line.split()) for line in lines] == [
+        " ".join(text.split())
+        for text in [
+            f"run {case} start: 1 new email",
+            f"model {case} fake · 0→0 tok · 0.0 s · $0.000 → find_contact",
+            f"model {case} fake · 0→0 tok · 0.0 s · $0.000 → send_email",
+            f'sent {case} → Aisha Rahman "Re: Door"',
+            "│ We are on it.",  # the sent text under its line
+            f"model {case} fake · 0→0 tok · 0.0 s · $0.000 → wait_for",
+            f"wait {case} for Aisha Rahman: a reply",
+            f"run end {case} handled",
+        ]
+    ]
+    # idle polls and API calls stay at DEBUG
+    assert not any(
+        "GET /messages" in r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.INFO
+    )
 
 
 async def test_several_tool_calls_in_one_reply_run_in_order(db: DbSchema) -> None:
@@ -230,6 +278,48 @@ async def test_taking_the_case_over_stops_the_run_at_the_next_step(
         assert not result.handled  # the claim is just released
         assert len(model.calls) == 1
         assert (await case_state(h))[0] == "manual"
+
+
+async def tool_events(h: Lab) -> list[tuple[str, bool, str]]:
+    return [
+        (e.data["tool"], e.data["ok"], e.text)
+        for e in await h.store.case_events(h.case_id)
+        if e.kind == "tool"
+    ]
+
+
+async def test_every_executed_tool_call_is_recorded_as_a_tool_event(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        agent, model = agent_for(
+            h, tool_message(FindContact(email=KEYLINE)), wait_for_aisha()
+        )
+        await agent.run(h.case_id, "run-1")
+        assert await tool_events(h) == [
+            ("find_contact", True, ""),
+            ("wait_for", True, ""),
+        ]
+        events = [e for e in await h.store.case_events(h.case_id) if e.kind == "tool"]
+        assert f"email={KEYLINE}" in events[0].data["args"]
+        # observability only: the model never sees tool events as case history
+        assert "- tool:" not in prompt_text(model, 1)
+
+
+async def test_a_refused_tool_call_is_recorded_with_the_refusal(db: DbSchema) -> None:
+    async with lab(db) as h:
+
+        async def operator_takes_over(messages: Any) -> Any:
+            await h.store.pool.execute(
+                "UPDATE cases SET status = 'manual' WHERE id = $1", h.case_id
+            )
+            return tool_message(
+                SendEmail(to=AISHA, text="On it.", in_reply_to=h.first.id)
+            )
+
+        agent, _ = agent_for(h, operator_takes_over)
+        await agent.run(h.case_id, "run-1")
+        assert await tool_events(h) == [("send_email", False, TAKEN)]
 
 
 async def test_a_follow_up_during_a_model_call_blocks_the_stale_send_and_is_seen(
@@ -664,7 +754,7 @@ async def test_the_operator_emergency_journey_authorises_a_contractor_without_a_
 ) -> None:
     async with lab(db) as h:
         await h.inbound(AISHA, "Water is pouring in!", urgency="emergency")
-        await decide(h, "instruction", "Send Keyline now, the tenant is home.")
+        await decide(h, "approve", "Send Keyline now, the tenant is home.")
         agent, model = agent_for(
             h,
             tool_message(ListContractors(trade="locks")),
@@ -715,3 +805,39 @@ async def test_the_agent_hands_its_judge_to_the_toolbox(db: DbSchema) -> None:
         assert len(judging.calls) == 1
         assert (await h.api.list_page(direction="outbound")).messages == []
         assert "use authorise_work" in prompt_text(model, 2)
+
+
+async def test_news_that_arrives_while_the_judge_thinks_stops_the_send(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+
+        class SlowJudge(ContractorJudge):
+            async def judge(self, text: str, subject: str | None):  # type: ignore[no-untyped-def]
+                await h.inbound(AISHA, "Actually, someone is home now.")
+                return await super().judge(text, subject)
+
+        judging = FakeModelClient(
+            {JUDGE: [JudgeVerdict(authorises=False, reason="A question.")]}
+        )
+        model = FakeModelClient(
+            {
+                PURPOSE: [
+                    tool_message(ListContractors(trade="locks")),
+                    tool_message(
+                        SendEmail(to=KEYLINE, text="Can you attend?", subject="Door")
+                    ),
+                    wait_for_aisha(),
+                ]
+            }
+        )
+        agent = CaseAgent(
+            h.store,
+            h.api,
+            model,
+            FAST,
+            judge=SlowJudge(judging),  # type: ignore[arg-type]
+        )
+        await agent.run(h.case_id, "run-1")
+        assert (await h.api.list_page(direction="outbound")).messages == []
+        assert "someone is home now" in prompt_text(model, 2)

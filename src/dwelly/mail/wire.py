@@ -146,7 +146,7 @@ class WebhookPayload(WireModel):
     """The JSON body of a webhook delivery (spec `WebhookPayload`)."""
 
     id: str
-    type: Literal["message.received", "ping"]
+    type: str  # `message.received` or `ping`; other types are accepted and ignored
     created_at: str
     data: WebhookData
 

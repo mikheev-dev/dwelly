@@ -29,7 +29,9 @@ def main() -> None:
     """Run the mock server; exits at start when `ANTHROPIC_API_KEY` is missing."""
     settings = MockSettings.load()
     settings.upstream_key()  # refuse to start without ANTHROPIC_API_KEY
-    log_path = setup_logging("mock", settings.state_dir, settings.log_level)
+    log_path = setup_logging(
+        "mock", settings.state_dir, settings.log_level, settings.log_format
+    )
     logger.info(
         "mock mailbox on http://%s:%d, simulated time x%g, log %s",
         settings.host,

@@ -25,7 +25,7 @@ import asyncpg
 from dwelly.agent.acks import EmergencyAcks
 from dwelly.agent.loop import CaseAgent, RunResult
 from dwelly.agent.outbox import Outbox
-from dwelly.core.log import log_context
+from dwelly.core.log import event, log_context
 from dwelly.mail.api import MailboxApi
 from dwelly.store.store import Store
 
@@ -110,7 +110,10 @@ class Dispatcher:
         if now is None:
             return
         for case_id in await self.store.write_due_no_reply_events(now):
-            logger.info("dispatcher: no reply on case %d", case_id)
+            logger.info(
+                "an awaited reply is overdue, the case runs again",
+                extra=event("no_reply", case=case_id),
+            )
 
     # --- slots and runs ---------------------------------------------------------------------------
 
