@@ -167,3 +167,202 @@ def test_missing_tables_show_a_message_not_a_traceback(
     app = run_app(db, monkeypatch)  # the temporary schema is empty
     assert not app.exception
     assert any("not ready" in w.value for w in app.warning)
+
+
+def keys(app: AppTest) -> set[str]:
+    return {button.key for button in app.button}
+
+
+async def events_of(db: DbSchema, case_id: int) -> list[tuple[str, str, dict]]:
+    async with db.store() as store:
+        return [(e.kind, e.text, e.data) for e in await store.case_events(case_id)]
+
+
+async def status_of(db: DbSchema, case_id: int) -> str:
+    async with db.store() as store:
+        return (await store.case(case_id)).status  # type: ignore[union-attr]
+
+
+async def set_status(db: DbSchema, case_id: int, status: str) -> None:
+    async with db.store() as store:
+        await store.pool.execute(
+            "UPDATE cases SET status = $2 WHERE id = $1", case_id, status
+        )
+
+
+@pytest.mark.component
+@pytest.mark.parametrize(
+    ("button", "text", "data"),
+    [
+        ("decline", "too dear", {"kind": "decline"}),
+        ("close", "", {"kind": "close"}),
+        ("send_text", "Hello Aisha", {"kind": "send_text"}),
+        ("instruction", "Ask for photos", {"kind": "instruction"}),
+    ],
+)
+def test_each_decision_button_writes_its_event(
+    db: DbSchema,
+    monkeypatch: pytest.MonkeyPatch,
+    button: str,
+    text: str,
+    data: dict,
+) -> None:
+    case_id = asyncio.run(seed(db))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    app.text_area(key="decision_text").input(text)
+    app.button(key=button).click()
+    app.run()
+    assert not app.exception
+    decisions = [
+        e for e in asyncio.run(events_of(db, case_id)) if e[0] == "operator_decision"
+    ]
+    assert decisions == [("operator_decision", text, data)]
+
+
+@pytest.mark.component
+@pytest.mark.parametrize("status", ["open", "waiting"])
+def test_decision_on_an_agent_case_keeps_its_status(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    case_id = asyncio.run(seed(db, status=status))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    app.text_area(key="decision_text").input("go on")
+    app.button(key="instruction").click()
+    app.run()
+    assert asyncio.run(status_of(db, case_id)) == status
+    assert any(e[0] == "operator_decision" for e in asyncio.run(events_of(db, case_id)))
+
+
+@pytest.mark.component
+def test_empty_text_decision_shows_a_notice_and_writes_nothing(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = asyncio.run(seed(db))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    app.button(key="send_text").click()
+    app.run()
+    assert not app.exception
+    assert "text" in shown(app)
+    assert not any(
+        e[0] == "operator_decision" for e in asyncio.run(events_of(db, case_id))
+    )
+
+
+@pytest.mark.component
+def test_manual_case_offers_only_return_and_close(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = asyncio.run(seed(db, status="manual"))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    assert {"return_to_agent", "close"} <= keys(app)
+    assert not keys(app) & {
+        "approve",
+        "decline",
+        "send_text",
+        "instruction",
+        "take_over",
+    }
+    app.text_area(key="decision_text").input("solved by phone")
+    app.button(key="close").click()
+    app.run()
+    assert not app.exception
+    assert asyncio.run(status_of(db, case_id)) == "closed"
+    kinds = [e[0] for e in asyncio.run(events_of(db, case_id))]
+    assert "operator_closed" in kinds
+    assert "operator_decision" not in kinds
+
+
+@pytest.mark.component
+def test_closed_case_has_no_decision_buttons(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = asyncio.run(seed(db, status="closed"))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    assert not app.exception
+    assert not keys(app) & {
+        "approve",
+        "decline",
+        "send_text",
+        "instruction",
+        "close",
+        "take_over",
+        "return_to_agent",
+    }
+
+
+@pytest.mark.component
+def test_a_failed_callback_is_a_notice_not_a_traceback(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = asyncio.run(seed(db))
+    app = open_case(run_app(db, monkeypatch), case_id)
+    asyncio.run(set_status(db, case_id, "closed"))  # closed behind the operator's back
+    app.button(key="take_over").click()
+    app.run()
+    assert not app.exception
+    assert "closed" in shown(app)
+
+
+@pytest.mark.component
+def test_decision_text_is_cleared_when_another_case_is_opened(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = asyncio.run(seed(db))
+    app = open_case(run_app(db, monkeypatch), first)
+    app.text_area(key="decision_text").input("meant for the first case")
+    app.run()
+    app.button(key="back").click()
+    app.run()
+    app.button(key=f"open_{first}").click()
+    app.run()
+    assert app.text_area(key="decision_text").value == ""
+
+
+@pytest.mark.component
+def test_model_calls_load_on_demand_and_are_shown_literally(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dwelly.model_client import CallRecord
+
+    case_id = asyncio.run(seed(db))
+
+    async def add_call() -> None:
+        async with db.store() as store:
+            record = CallRecord(
+                "c1",
+                "case",
+                "anthropic/claude-sonnet-5.5",
+                {"q": HOSTILE},
+                {"a": HOSTILE},
+                5,
+                2,
+                9,
+            )
+            await store.record_model_call(record, case_id)
+            await store.add_event(case_id, "note", HOSTILE, {"x": HOSTILE})
+
+    asyncio.run(add_call())
+    app = open_case(run_app(db, monkeypatch), case_id)
+    assert not any("case  anthropic" in str(t.value) for t in app.text)
+    assert HOSTILE in shown(app)  # event text, literal
+    app.toggle(key="show_calls").set_value(True)
+    app.run()
+    assert not app.exception
+    assert any("anthropic/claude-sonnet-5.5" in str(t.value) for t in app.text)
+    assert all("<script>" not in m.value for m in app.markdown)
+    assert any("alert(1)" in c.value for c in app.code)
+
+
+@pytest.mark.component
+def test_pending_quote_shows_as_approval_state(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_id = asyncio.run(seed(db, status="waiting"))
+
+    async def quote() -> None:
+        async with db.store() as store:
+            await store.record_quote(case_id, "msg_1", "c@example.com", 290.0)
+
+    asyncio.run(quote())
+    app = run_app(db, monkeypatch)
+    assert "Approval of £290" in shown(app)

@@ -18,11 +18,11 @@ EVENT_LABELS = {
     "take_over": "Operator took over",
     "not_suspicious": "Marked not suspicious",
     "quote": "Quote recorded",
-    "approval": "Approval recorded",
+    "approval": "Landlord approval recorded",
     "send_started": "Sending started",
     "sent": "Email sent",
     "send_failed": "Send failed",
-    "tool_refused": "Tool refused",
+    "operator_closed": "Operator closed the case",
 }
 
 
@@ -38,7 +38,7 @@ class CaseCard:
     deadline: datetime | None
     waiting_for: str | None
     last_activity: datetime | None
-    quote_amount: float | None
+    quote_amount: float | None  # the latest quote, only while no approval came after it
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ def state_label(card: CaseCard) -> str:
     if card.status == "closed":
         return "Closed"
     if card.status == "waiting":
-        if card.quote_amount is not None and card.waiting_for == "landlord":
+        if card.quote_amount is not None:  # a quote with no approval after it
             return f"Approval of £{card.quote_amount:g}"
         return "Question sent"
     return "Agent is working"
@@ -131,19 +131,3 @@ def event_label(kind: str) -> str:
 def call_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     """Estimated USD of one call, from the mock's price table (other ids are priced as Haiku, as the mock serves them)."""
     return cost_usd(MAPPED_MODELS.get(model, HAIKU), prompt_tokens, completion_tokens)
-
-
-def aggregate_usage(calls: Iterable[tuple[str, str, int, int]]) -> list[UsageRow]:
-    """Sum (model, purpose, prompt tokens, completion tokens) rows per model and purpose."""
-    totals: dict[tuple[str, str], list[int]] = {}
-    for model, purpose, prompt, completion in calls:
-        entry = totals.setdefault((model, purpose), [0, 0, 0])
-        entry[0] += 1
-        entry[1] += prompt
-        entry[2] += completion
-    return [
-        UsageRow(
-            model, purpose, n, prompt, completion, call_cost(model, prompt, completion)
-        )
-        for (model, purpose), (n, prompt, completion) in sorted(totals.items())
-    ]

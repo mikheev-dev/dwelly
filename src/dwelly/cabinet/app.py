@@ -40,7 +40,7 @@ def run[T](coroutine: Coroutine[Any, Any, T]) -> T:
     """
     try:
         return asyncio.run(coroutine)
-    except (OSError, TimeoutError, asyncpg.UndefinedTableError) as error:
+    except (OSError, TimeoutError, asyncpg.PostgresError) as error:
         logger.warning("database not ready: %s", type(error).__name__)
         st.warning(
             "The database is not ready yet (the agent creates the tables at start)."
@@ -64,6 +64,11 @@ def open_case(case_id: int) -> None:
     """Button callback: go to the case page."""
     st.session_state["page"] = "case"
     st.session_state["case_id"] = case_id
+    st.session_state["decision_text"] = (
+        ""  # text typed for another case must not carry over
+    )
+    st.session_state.pop("notice", None)
+    st.session_state["show_calls"] = False
 
 
 def go(page: str) -> None:
@@ -140,15 +145,28 @@ def render_timeline(detail: CaseDetail) -> None:
                     )
 
 
+def act(action: Coroutine[Any, Any, None], done: str) -> bool:
+    """Run a write for a button callback; a refusal becomes a notice, never a traceback."""
+    try:
+        run(action)
+    except (ValueError, LookupError) as error:
+        st.session_state["notice"] = str(error)
+        return False
+    st.session_state["notice"] = done
+    return True
+
+
 def mark_not_suspicious(case_id: int, message_id: str) -> None:
     """Button callback: clear the flag."""
-    run(queries().not_suspicious(case_id, message_id))
+    act(queries().not_suspicious(case_id, message_id), "Marked as not suspicious.")
 
 
-def render_calls(detail: CaseDetail) -> None:
-    """Model calls of the case; the request and response open on demand."""
+def render_calls(case_id: int) -> None:
+    """Model calls of the case, loaded only while the toggle is on (they are heavy)."""
     st.subheader("Model calls")
-    for number, call in enumerate(detail.calls, start=1):
+    if not st.toggle("Show model calls", key="show_calls"):
+        return
+    for number, call in enumerate(run(queries().case_calls(case_id)), start=1):
         tokens = f"{call.prompt_tokens} in / {call.completion_tokens} out"
         error = f"  ERROR: {call.error}" if call.error else ""
         st.text(
@@ -162,7 +180,7 @@ def render_calls(detail: CaseDetail) -> None:
 
 @st.fragment(run_every=REFRESH)
 def case_body(case_id: int) -> None:
-    """The refreshing part of the case page: header, people, timeline, calls."""
+    """The refreshing part of the case page: header, people, timeline."""
     detail = run(queries().case_detail(case_id))
     if detail is None:
         st.error("This case does not exist.")
@@ -185,78 +203,86 @@ def case_body(case_id: int) -> None:
         st.text(f"{party.role or 'unknown role'}: {party.name or ''} <{party.email}>")
     st.subheader("Timeline")
     render_timeline(detail)
-    render_calls(detail)
 
 
 def decide(case_id: int, kind: str) -> None:
-    """Button callback: write the decision with the typed text; a failure is shown, not raised."""
+    """Button callback: write the decision with the typed text."""
     text = st.session_state.get("decision_text", "")
-    try:
-        run(queries().decide(case_id, kind, text))
-    except ValueError as error:
-        st.session_state["notice"] = str(error)
-        return
-    st.session_state["decision_text"] = ""
-    st.session_state["notice"] = f"Recorded: {kind}"
+    if act(queries().decide(case_id, kind, text), f"Recorded: {kind}"):
+        st.session_state["decision_text"] = ""
 
 
 def take_over(case_id: int) -> None:
     """Button callback: the operator takes the case."""
-    run(queries().take_over(case_id))
-    st.session_state["notice"] = "Taken over; the agent will not touch this case."
+    act(queries().take_over(case_id), "Taken over; the agent will not touch this case.")
 
 
 def return_to_agent(case_id: int) -> None:
     """Button callback: give the case back to the agent with the typed text as an instruction."""
-    try:
-        run(
-            queries().return_to_agent(
-                case_id, st.session_state.get("decision_text", "")
-            )
-        )
-    except ValueError as error:
-        st.session_state["notice"] = str(error)
-        return
-    st.session_state["decision_text"] = ""
-    st.session_state["notice"] = "Returned to the agent."
+    text = st.session_state.get("decision_text", "")
+    if act(queries().return_to_agent(case_id, text), "Returned to the agent."):
+        st.session_state["decision_text"] = ""
+
+
+def close_manual(case_id: int) -> None:
+    """Button callback: close a case the operator handled themselves."""
+    text = st.session_state.get("decision_text", "")
+    if act(queries().close_manual(case_id, text), "Closed."):
+        st.session_state["decision_text"] = ""
 
 
 def decision_panel(case_id: int) -> None:
-    """Free text and the buttons; each button writes one decision (see `CabinetQueries`)."""
-    st.subheader("Decision")
-    st.text_area("Text for the agent or the person", key="decision_text", height=100)
-    labels = [
-        ("approve", "Approve"),
-        ("decline", "Decline"),
-        ("send_text", "Reply to the person with this text"),
-        ("instruction", "Instruct the agent"),
-        ("close", "Close"),
-    ]
-    columns = st.columns(len(labels))
-    for column, (kind, label) in zip(columns, labels, strict=True):
-        column.button(label, key=kind, on_click=decide, args=(case_id, kind))
-    left, right = st.columns(2)
-    left.button("Take over", key="take_over", on_click=take_over, args=(case_id,))
-    right.button(
-        "Return to agent",
-        key="return_to_agent",
-        on_click=return_to_agent,
-        args=(case_id,),
-    )
+    """Free text and the buttons for the case's status (see `CabinetQueries`).
+
+    Agent cases: all decisions plus take over. Manual cases (the operator owns them): only
+    return to agent and close. Closed cases: nothing (a new email reopens them).
+    """
+    status = run(queries().case_status(case_id))
     notice = st.session_state.pop("notice", None)
+    st.subheader("Decision")
+    if status == "closed":
+        st.text("Closed. A new email from a party reopens the case.")
+    elif status is not None:
+        st.text_area(
+            "Text for the agent or the person", key="decision_text", height=100
+        )
+        if status == "manual":
+            left, right = st.columns(2)
+            left.button(
+                "Return to agent",
+                key="return_to_agent",
+                on_click=return_to_agent,
+                args=(case_id,),
+            )
+            right.button("Close", key="close", on_click=close_manual, args=(case_id,))
+        else:
+            labels = [
+                ("approve", "Approve"),
+                ("decline", "Decline"),
+                ("send_text", "Reply to the person with this text"),
+                ("instruction", "Instruct the agent"),
+                ("close", "Close"),
+            ]
+            columns = st.columns(len(labels) + 1)
+            for column, (kind, label) in zip(columns, labels, strict=False):
+                column.button(label, key=kind, on_click=decide, args=(case_id, kind))
+            columns[-1].button(
+                "Take over", key="take_over", on_click=take_over, args=(case_id,)
+            )
     if notice:
         st.text(notice)
 
 
 def case_page() -> None:
     """One case: the live body, then the decision panel."""
-    st.button("Back to all cases", on_click=go, args=("overview",))
+    st.button("Back to all cases", key="back", on_click=go, args=("overview",))
     case_id = st.session_state.get("case_id")
     if case_id is None:
         st.error("No case selected.")
         return
     decision_panel(case_id)
     case_body(case_id)
+    render_calls(case_id)  # outside the fragment: heavy, not reloaded every tick
 
 
 @st.fragment(run_every=REFRESH)

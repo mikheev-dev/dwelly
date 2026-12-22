@@ -18,7 +18,6 @@ import asyncpg
 from dwelly.cabinet.view import (
     CaseCard,
     UsageRow,
-    aggregate_usage,
     call_cost,
 )
 from dwelly.store import Party, init_connection
@@ -26,12 +25,20 @@ from dwelly.store import Party, init_connection
 logger = logging.getLogger(__name__)
 
 DECISION_KINDS = ("instruction", "send_text", "approve", "decline", "close")
+# These decisions mean nothing without the operator's words.
+TEXT_KINDS = ("instruction", "send_text")
 
+# `quote_amount`: the latest `quote` while no approval (the landlord's `approval` event, or an
+# operator `approve` decision) came after it; the shapes are those of `Store.record_quote`.
 CARD_SQL = """
     SELECT c.id, c.title, c.urgency, c.status, c.summary, c.deadline, c.waiting_for,
         (SELECT max(e.sim_time) FROM events e WHERE e.case_id = c.id) AS last_activity,
-        (SELECT e.data FROM events e WHERE e.case_id = c.id AND e.kind = 'quote'
-         ORDER BY e.seq DESC LIMIT 1) AS quote
+        (SELECT q.data FROM events q WHERE q.case_id = c.id AND q.kind = 'quote'
+           AND NOT EXISTS (
+               SELECT 1 FROM events a WHERE a.case_id = c.id AND a.seq > q.seq
+                 AND (a.kind = 'approval'
+                      OR (a.kind = 'operator_decision' AND a.data->>'kind' = 'approve')))
+         ORDER BY q.seq DESC LIMIT 1) AS quote
     FROM cases c"""
 
 
@@ -83,7 +90,6 @@ class CaseDetail:
     card: CaseCard
     parties: list[Party]
     timeline: list[TimelineItem]
-    calls: list[CallRow]
 
 
 def amount_of(quote: dict[str, Any] | None) -> float | None:
@@ -141,7 +147,7 @@ class CabinetQueries:
         return Overview(now, [card_of(row) for row in rows])
 
     async def case_detail(self, case_id: int) -> CaseDetail | None:
-        """The case page: header, parties, one timeline of mail and events, model calls."""
+        """The case page: header, parties, one timeline of mail and events."""
         async with self.connect() as connection:
             row = await connection.fetchrow(CARD_SQL + " WHERE c.id = $1", case_id)
             if row is None:
@@ -162,27 +168,47 @@ class CabinetQueries:
                 "ORDER BY seq",
                 case_id,
             )
-            calls = await connection.fetch(
-                "SELECT * FROM model_calls WHERE case_id = $1 ORDER BY id", case_id
-            )
         return CaseDetail(
             now=now,
             card=card_of(row),
             parties=[Party(**dict(party)) for party in parties],
             timeline=build_timeline(mail, events),
-            calls=[call_row(call) for call in calls],
         )
+
+    async def case_status(self, case_id: int) -> str | None:
+        """A case's status (cheap, for the decision panel); None if it does not exist."""
+        async with self.connect() as connection:
+            return await connection.fetchval(
+                "SELECT status FROM cases WHERE id = $1", case_id
+            )
+
+    async def case_calls(self, case_id: int) -> list[CallRow]:
+        """The case's model calls with full request and response (heavy: loaded on demand)."""
+        async with self.connect() as connection:
+            rows = await connection.fetch(
+                "SELECT * FROM model_calls WHERE case_id = $1 ORDER BY id", case_id
+            )
+        return [call_row(row) for row in rows]
 
     async def usage(self) -> list[UsageRow]:
         """Calls, tokens and estimated cost per model and purpose, over all stored calls."""
         async with self.connect() as connection:
             rows = await connection.fetch(
-                "SELECT model, purpose, prompt_tokens, completion_tokens FROM model_calls"
+                "SELECT model, purpose, count(*) AS calls, sum(prompt_tokens) AS prompt, "
+                "sum(completion_tokens) AS completion FROM model_calls "
+                "GROUP BY model, purpose ORDER BY model, purpose"
             )
-        return aggregate_usage(
-            (r["model"], r["purpose"], r["prompt_tokens"], r["completion_tokens"])
+        return [
+            UsageRow(
+                r["model"],
+                r["purpose"],
+                r["calls"],
+                r["prompt"],
+                r["completion"],
+                call_cost(r["model"], r["prompt"], r["completion"]),
+            )
             for r in rows
-        )
+        ]
 
     # --- decisions: each is one transaction ------------------------------------------------------
 
@@ -195,6 +221,8 @@ class CabinetQueries:
         """
         if kind not in DECISION_KINDS:
             raise ValueError(f"unknown decision kind {kind!r}")
+        if kind in TEXT_KINDS and not text.strip():
+            raise ValueError(f"a {kind} decision needs text")
         data: dict[str, Any] = {"kind": kind}
         if amount is not None and kind == "approve":
             data["amount"] = amount
@@ -217,6 +245,19 @@ class CabinetQueries:
             await self.write_event(connection, case_id, "take_over")
             await connection.execute(
                 "UPDATE cases SET status = 'manual', updated_at = now() WHERE id = $1",
+                case_id,
+            )
+
+    async def close_manual(self, case_id: int, text: str = "") -> None:
+        """Close a `manual` case the operator solved themselves (no agent run, no decision event)."""
+        async with self.connect() as connection, connection.transaction():
+            status = await self.lock_case(connection, case_id)
+            if status != "manual":
+                raise ValueError(f"case {case_id} is {status}, not manual")
+            await self.write_event(connection, case_id, "operator_closed", text)
+            await connection.execute(
+                "UPDATE cases SET status = 'closed', waiting_for = NULL, updated_at = now() "
+                "WHERE id = $1",
                 case_id,
             )
 

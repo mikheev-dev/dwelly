@@ -6,8 +6,6 @@ import pytest
 
 from dwelly.cabinet.view import (
     CaseCard,
-    UsageRow,
-    aggregate_usage,
     call_cost,
     deadline_text,
     format_minutes,
@@ -108,6 +106,13 @@ def test_state_labels() -> None:
         state_label(card(status="waiting", waiting_for="landlord", quote_amount=290))
         == "Approval of £290"
     )
+    # the agent's own wording of what it waits for does not matter
+    assert (
+        state_label(
+            card(status="waiting", waiting_for="the landlord's OK", quote_amount=290)
+        )
+        == "Approval of £290"
+    )
 
 
 @pytest.mark.unit
@@ -125,32 +130,3 @@ def test_call_cost_other_ids_are_priced_as_haiku_like_the_mock() -> None:
     assert call_cost("openai/gpt-5.6-luna", 1_000_000, 1_000_000) == pytest.approx(
         price_in + price_out
     )
-
-
-@pytest.mark.unit
-def test_aggregate_usage_groups_by_model_and_purpose() -> None:
-    rows = aggregate_usage(
-        [
-            ("anthropic/claude-haiku-5.5", "triage", 100, 10),
-            ("anthropic/claude-haiku-5.5", "triage", 200, 20),
-            ("anthropic/claude-sonnet-5.5", "case", 1000, 100),
-        ]
-    )
-    assert rows == [
-        UsageRow(
-            "anthropic/claude-haiku-5.5",
-            "triage",
-            2,
-            300,
-            30,
-            call_cost("anthropic/claude-haiku-5.5", 300, 30),
-        ),
-        UsageRow(
-            "anthropic/claude-sonnet-5.5",
-            "case",
-            1,
-            1000,
-            100,
-            call_cost("anthropic/claude-sonnet-5.5", 1000, 100),
-        ),
-    ]

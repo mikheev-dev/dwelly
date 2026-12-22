@@ -218,8 +218,10 @@ async def test_case_detail_merges_mail_and_events_in_time_order(db: DbSchema) ->
         assert detail.timeline[0].risk_reason == "odd"
         assert detail.timeline[1].data == {"x": 1}
         assert [p.email for p in detail.parties] == ["aisha@example.com"]
-        assert [c.purpose for c in detail.calls] == ["triage"]
-        assert detail.calls[0].request == {"m": 1}
+        assert not hasattr(detail, "calls")  # loaded on demand, not on every refresh
+        calls = await CabinetQueries(db.url, db.schema).case_calls(case_id)
+        assert [c.purpose for c in calls] == ["triage"]
+        assert calls[0].request == {"m": 1}
 
 
 @pytest.mark.db
@@ -245,3 +247,68 @@ async def test_usage_totals_equal_the_sum_of_model_calls(db: DbSchema) -> None:
         assert sum(r.prompt_tokens for r in rows) == 1150
         assert sum(r.completion_tokens for r in rows) == 215
         assert len(rows) == 2
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("kind", ["send_text", "instruction"])
+@pytest.mark.parametrize("text", ["", "   \n\t"])
+async def test_text_decisions_need_text(db: DbSchema, kind: str, text: str) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)
+        with pytest.raises(ValueError, match="text"):
+            await CabinetQueries(db.url, db.schema).decide(case_id, kind, text)
+        assert await store.case_events(case_id) == []
+        assert (await case_row(store, case_id))["status"] == "needs_operator"
+
+
+@pytest.mark.db
+async def test_return_to_agent_text_stays_optional(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store, status="manual")
+        await CabinetQueries(db.url, db.schema).return_to_agent(case_id, "  ")
+        assert (await case_row(store, case_id))["status"] == "open"
+
+
+@pytest.mark.db
+async def test_close_manual_closes_directly_without_a_run(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store, status="manual")
+        await store.add_event(case_id, "email")
+        await CabinetQueries(db.url, db.schema).close_manual(case_id, "solved by phone")
+        assert (await case_row(store, case_id))["status"] == "closed"
+        event = await last_event(store, case_id, "operator_closed")
+        assert event.text == "solved by phone"
+        assert await store.claim_case("run_1") is None
+        kinds = [e.kind for e in await store.case_events(case_id)]
+        assert "operator_decision" not in kinds
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("status", ["open", "needs_operator", "closed"])
+async def test_close_manual_only_from_manual(db: DbSchema, status: str) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store, status=status)
+        with pytest.raises(ValueError, match="manual"):
+            await CabinetQueries(db.url, db.schema).close_manual(case_id, "")
+        assert (await case_row(store, case_id))["status"] == status
+
+
+@pytest.mark.db
+async def test_pending_quote_is_shown_until_it_is_approved(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store, status="waiting")
+        queries = CabinetQueries(db.url, db.schema)
+
+        async def amount() -> float | None:
+            (card,) = (await queries.overview()).cards
+            return card.quote_amount
+
+        assert await amount() is None
+        await store.record_quote(case_id, "msg_1", "contractor@example.com", 290.0)
+        assert await amount() == 290.0
+        await store.record_approval(case_id, "msg_1", "landlord@example.com", 290.0)
+        assert await amount() is None
+        await store.record_quote(case_id, "msg_1", "contractor@example.com", 400.0)
+        assert await amount() == 400.0
+        await queries.decide(case_id, "approve", "")
+        assert await amount() is None
