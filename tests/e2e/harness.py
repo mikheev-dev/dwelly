@@ -6,6 +6,7 @@ mailbox and on what the agent stored, never on prompts.
 
 import asyncio
 import logging
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -20,9 +21,10 @@ from dwelly.agent.loop import AgentTiming
 from dwelly.core.config import MockSettings, Settings
 from dwelly.mail.api import MailboxApi
 from dwelly.mail.sync import SyncTiming
+from dwelly.mail.webhook import sign
 from dwelly.mail.wire import Message
 from dwelly.mock import build_app
-from dwelly.mock.server import CONTROL_PREFIX, error_response
+from dwelly.mock.server import CONTROL_PREFIX, WEBHOOKS, error_response
 from dwelly.model.fakes import FakeModelClient
 from dwelly.service import Service
 from dwelly.store.records import CaseView
@@ -36,6 +38,35 @@ PLAYER_TICK_S = 0.05
 MAIL_KEY = "mocked"
 CONTROL_KEY = "mock-control"
 FAST = SyncTiming(interval_s=0.03, backoff_base_s=0.03, backoff_cap_s=0.1)
+
+
+def free_port() -> int:
+    """A TCP port nobody listens on right now (for the agent's webhook route)."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
+
+
+@dataclass(frozen=True)
+class WebhookSetup:
+    """Webhook knobs of a harness: the agent registers `url` (None: no webhook) and serves `port`;
+    `faults` is the mock's `MOCK_WEBHOOK_FAULTS` text."""
+
+    port: int
+    url: str | None
+    faults: str = ""
+
+    @classmethod
+    def working(cls, faults: str = "") -> WebhookSetup:
+        """The agent's route is reachable at the URL it registers."""
+        port = free_port()
+        return cls(port, f"http://127.0.0.1:{port}/webhooks/mail", faults)
+
+    @classmethod
+    def dead(cls) -> WebhookSetup:
+        """The URL registered points at a port nobody serves."""
+        return cls(free_port(), f"http://127.0.0.1:{free_port()}/webhooks/mail")
 
 
 @dataclass
@@ -61,14 +92,19 @@ class Harness:
         timing: SyncTiming = FAST,
         model: FakeModelClient | None = None,
         case_model: FakeModelClient | None = None,
+        webhook: WebhookSetup | None = None,
     ) -> None:
         self.db = db
+        self.webhook = webhook
         self.timing = timing
         self.model = model or RuleModel()
         self.case_model = case_model
         self.players: asyncio.Task[None] | None = None
         self.mock_settings = MockSettings(
-            api_key=MAIL_KEY, control_key=CONTROL_KEY, ANTHROPIC_API_KEY="unused"
+            api_key=MAIL_KEY,
+            control_key=CONTROL_KEY,
+            ANTHROPIC_API_KEY="unused",
+            webhook_faults=webhook.faults if webhook else "",
         )
         self.mock: TestServer | None = None
         self.port: int | None = None
@@ -89,13 +125,14 @@ class Harness:
         timing: SyncTiming = FAST,
         model: FakeModelClient | None = None,
         case_model: FakeModelClient | None = None,
+        webhook: WebhookSetup | None = None,
     ) -> AsyncIterator[Harness]:
         """Start mock and service; on exit stop them and close the store and sessions.
 
-        `model` stands in for triage's model; the default `RuleModel` files every email as
+        `webhook` turns webhooks on (see `WebhookSetup`). `model` stands in for triage's model; the default `RuleModel` files every email as
         one routine case. `case_model` stands in for the case agent's model.
         """
-        harness = cls(db, timing, model, case_model)
+        harness = cls(db, timing, model, case_model, webhook)
         harness.store = await Store.open(db.url, schema=db.schema)
         harness.http = aiohttp.ClientSession()
         await harness.start_mock()
@@ -168,8 +205,13 @@ class Harness:
 
     async def start_service(self) -> None:
         """Run `Service.run()` as a background task."""
+        hook = self.webhook
         settings = Settings(
-            base_url=self.base_url, api_key=MAIL_KEY, database_url=self.db.url
+            base_url=self.base_url,
+            api_key=MAIL_KEY,
+            database_url=self.db.url,
+            webhook_url=hook.url if hook else None,
+            webhook_port=hook.port if hook else 8091,
         )
         self.service = Service(
             settings,
@@ -193,6 +235,32 @@ class Harness:
             await task
         except asyncio.CancelledError:
             pass
+
+    async def post_webhook(
+        self, body: bytes, secret: str, timestamp: str = "1767225600"
+    ) -> int:
+        """Post `body` to the agent's webhook route, signed with `secret`; returns the HTTP status."""
+        assert self.webhook is not None
+        async with self.http.post(
+            f"http://127.0.0.1:{self.webhook.port}/webhooks/mail",
+            data=body,
+            headers={
+                "X-Sim-Timestamp": timestamp,
+                "X-Sim-Signature": sign(secret, timestamp, body),
+            },
+        ) as response:
+            return response.status
+
+    def subscription_secret(self) -> str | None:
+        """The secret the mock issued to the agent (None before registration)."""
+        assert self.mock is not None
+        subscription = self.mock.app[WEBHOOKS].subscription
+        return subscription.secret if subscription else None
+
+    def service_receiver_secret(self) -> str | None:
+        """The secret the agent verifies deliveries with (None before registration)."""
+        receiver = self.service.receiver if self.service else None
+        return receiver.secret if receiver else None
 
     async def restart_service(self) -> None:
         """Stop and start the agent; the database keeps its state, like a real restart."""

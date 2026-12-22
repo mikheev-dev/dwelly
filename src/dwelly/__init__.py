@@ -10,7 +10,8 @@ Module map:
 - `core/`: `config` (settings from environment variables), `log` (logging setup, per-call context ids),
   `untrusted` (helpers that fence off outside text in prompts)
 - `mail/`: `wire` (pydantic models of the mailbox API objects, time helpers), `api` (`MailboxApi`, the only
-  HTTP client for the mailbox), `sync` (`MailboxSync`, the polling loop that stores new mail)
+  HTTP client for the mailbox), `sync` (`MailboxSync`, the polling loop that stores new mail), `webhook`
+  (`sign`/`verify`, `WebhookReceiver` route, `register_webhook`, `discover_tunnel_url`: webhooks only wake the poll)
 - `model/`: `client` (`ModelClient`, the only caller of the language model), `fakes` (its test double)
 - `policy`: the agency's rules (urgency, reply hours, hand-over topics, spend limit), pure
 - `store/`: `records` (row dataclasses), `store` (`Store`, Postgres access), `schema.sql` (its tables)
@@ -25,9 +26,9 @@ Module map:
   emergency acknowledgement), `dispatcher` (`Dispatcher`: one poll = acks, silence, claims and runs)
 - `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
-- `service`: wires settings, store, API client, sync, triage and the dispatcher; handles shutdown signals
+- `service`: wires settings, store, API client, sync, webhook route, triage and the dispatcher; handles shutdown signals
 - `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
-- `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`) plus the rehearsal:
+- `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `webhooks`, `model_proxy`) plus the rehearsal:
   `cast` (personas and beats as data), `personas` (engine), `transcript`, `checks` (`dwelly-check-run`)
 """
 

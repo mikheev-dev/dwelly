@@ -135,6 +135,58 @@ class ErrorResponse(WireModel):
     error: ErrorDetail
 
 
+class WebhookData(WireModel):
+    """The ids in a `message.received` event; empty for `ping`."""
+
+    message_id: str | None = None
+    thread_id: str | None = None
+
+
+class WebhookPayload(WireModel):
+    """The JSON body of a webhook delivery (spec `WebhookPayload`)."""
+
+    id: str
+    type: Literal["message.received", "ping"]
+    created_at: str
+    data: WebhookData
+
+
+class Subscribe(WireModel):
+    """Body of `POST /subscriptions`."""
+
+    url: str
+
+
+class Subscription(WireModel):
+    """A registered webhook URL and the secret that signs its deliveries."""
+
+    id: str
+    url: str
+    secret: str
+    created_at: str
+
+
+class PingResult(WireModel):
+    """What happened to the `ping` sent at registration."""
+
+    delivered: bool
+    http_status: float | None
+    error: str | None
+
+
+class Subscribed(WireModel):
+    """Response of `POST /subscriptions`: the subscription and the ping's result."""
+
+    subscription: Subscription
+    ping: PingResult
+
+
+class CurrentSubscription(WireModel):
+    """Response of `GET /subscriptions`; `subscription` is None when none is registered."""
+
+    subscription: Subscription | None
+
+
 def format_time(moment: datetime) -> str:
     """ISO 8601 UTC with milliseconds and a trailing Z."""
     return (

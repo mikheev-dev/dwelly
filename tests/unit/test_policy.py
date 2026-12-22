@@ -171,6 +171,8 @@ def test_agent_rules_text_adds_the_tool_rules_to_the_agency_rules() -> None:
     assert str(policy.MAX_SENDS_PER_RUN) in text
     assert "hand_over" in text
     assert "bank" in text
+    assert "do not ask the landlord again" in text
+    assert "flagged suspicious" in text
 
 
 # --- phase 5b: the emergency acknowledgement -------------------------------------------------------

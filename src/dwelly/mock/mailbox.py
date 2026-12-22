@@ -104,6 +104,8 @@ class MockMailbox:
         self.messages: list[Message] = []
         self.by_id: dict[str, Message] = {}
         self.thread_count = 0
+        # Called with each inbound message once stored; the server hooks webhooks in here.
+        self.on_inbound: Callable[[Message], None] | None = None
 
     # Public methods are async (the mock's service API, D16); the core below is plain in-memory code.
 
@@ -271,6 +273,8 @@ class MockMailbox:
         )
         self.messages.append(message)
         self.by_id[message_id] = message
+        if direction == "inbound" and self.on_inbound is not None:
+            self.on_inbound(message)
         return message
 
     @staticmethod

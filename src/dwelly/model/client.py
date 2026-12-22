@@ -97,13 +97,15 @@ class ModelClient:
         """One step of a tool loop; `tools` come from `openai.pydantic_function_tool(ArgsModel)`.
 
         Returns the assistant message (text and/or parsed tool calls). `ModelError` when tool
-        arguments do not match their schema.
+        arguments do not match their schema. One tool call per reply (`parallel_tool_calls=False`):
+        a step is one decision, and the next one sees its result.
         """
         completion, record = await self.call(
             purpose,
             messages,
             invalid="tool arguments do not match the schema",
             tools=tools,
+            parallel_tool_calls=False,
         )
         return completion.choices[0].message, record
 

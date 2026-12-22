@@ -13,12 +13,15 @@ from pydantic import BaseModel, ValidationError
 from dwelly.mail.wire import (
     Contact,
     ContactList,
+    CurrentSubscription,
     Direction,
     ErrorResponse,
     Message,
     MessageList,
     Role,
     SendMessage,
+    Subscribed,
+    Subscription,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,6 +145,19 @@ class MailboxApi:
             "GET", "/contacts", params={"email": email, "role": role}
         )
         return self.parse("GET /contacts", ContactList, data, status).contacts
+
+    async def subscribe(self, url: str) -> Subscribed:
+        """`POST /subscriptions`: replaces any earlier URL and issues a new secret; pings `url`."""
+        status, data = await self.request(
+            "POST", "/subscriptions", json_body={"url": url}
+        )
+        return self.parse("POST /subscriptions", Subscribed, data, status)
+
+    async def current_subscription(self) -> Subscription | None:
+        """`GET /subscriptions`: the registered webhook, or None."""
+        status, data = await self.request("GET", "/subscriptions")
+        parsed = self.parse("GET /subscriptions", CurrentSubscription, data, status)
+        return parsed.subscription
 
     def parse[T: BaseModel](
         self, operation: str, model: type[T], data: Any, status: int

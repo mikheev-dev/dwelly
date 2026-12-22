@@ -91,8 +91,24 @@ class Settings(EnvSettings):
     case_model: Annotated[str, Field(min_length=1, description="a model id")] = (
         "anthropic/claude-sonnet-5.5"
     )
+    # Where the mailbox server reaches this agent, e.g. `https://<tunnel>/webhooks/mail`.
+    # Unset or empty: no webhook, polling only.
+    webhook_url: Annotated[str | None, Field(description="a URL")] = None
+    # Optional helper for `compose.live.yaml`: the cloudflared metrics URL (`http://cloudflared:2000`).
+    # Used only when `WEBHOOK_URL` is empty; asks it for the quick tunnel's hostname.
+    tunnel_metrics_url: Annotated[str | None, Field(description="a URL")] = None
+    # The port the agent's own HTTP server (the webhook route) listens on.
+    webhook_port: Annotated[
+        int, Field(ge=0, le=65535, description="an integer from 0 to 65535")
+    ] = 8091
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
+
+    @field_validator("webhook_url", "tunnel_metrics_url")
+    @classmethod
+    def empty_url_is_none(cls, value: str | None) -> str | None:
+        """Compose passes `WEBHOOK_URL=` when `.env` does not set it: that means "not set"."""
+        return value.strip() or None if value else None
 
     @field_validator("base_url")
     @classmethod
@@ -127,6 +143,8 @@ class MockSettings(EnvSettings):
     upstream_url: str = "https://api.anthropic.com/v1/chat/completions"
     # `off` (no personas or beats), `morning` (cases 1-6), `stress` (all) or case ids like `7,10`
     scenario_mode: str = "off"
+    # Webhook misbehaviour for tests: `duplicate=0.3,drop=0.2,reorder=0.3` (rates 0..1); empty = none.
+    webhook_faults: str = ""
     anthropic_api_key: Annotated[
         SecretStr | None, Field(validation_alias="ANTHROPIC_API_KEY")
     ] = None

@@ -42,6 +42,8 @@ services:
       BASE_URL: http://mock:8090
       API_KEY: mocked
       DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
+      # The mock reaches the agent over the compose network; no tunnel in a rehearsal.
+      WEBHOOK_URL: http://agent:8091/webhooks/mail
     volumes:
       - ./src:/app/src
       - ./.state:/app/.state

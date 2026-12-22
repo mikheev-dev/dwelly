@@ -402,6 +402,7 @@ async def test_model_client_tools_returns_typed_tool_calls(
     assert call.function.parsed_arguments == Lookup(q="cat")
     sent_tool = upstream.seen[0][1]["tools"][0]
     assert sent_tool["function"]["strict"] is True
+    assert upstream.seen[0][1]["parallel_tool_calls"] is False  # one effect per step
     assert sent_tool["function"]["parameters"]["additionalProperties"] is False
     assert record.request == {**upstream.seen[0][1], "model": HAIKU}
     assert record.request["tools"][0]["function"]["strict"] is True

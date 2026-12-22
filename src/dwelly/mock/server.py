@@ -16,16 +16,18 @@ import aiohttp
 from aiohttp import web
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from dwelly.core.config import MockSettings
+from dwelly.core.config import ConfigError, MockSettings
 from dwelly.core.log import log_context
 from dwelly.mail.wire import (
     Address,
     ContactList,
+    CurrentSubscription,
     Direction,
     ErrorDetail,
     ErrorResponse,
     Role,
     SendMessage,
+    Subscribe,
     WireModel,
     format_time,
     parse_time,
@@ -34,6 +36,7 @@ from dwelly.mock.mailbox import MailboxError, MockMailbox, Scenario, SimClock
 from dwelly.mock.model_proxy import ModelProxy
 from dwelly.mock.personas import HaikuWriter, Rehearsal, Writer
 from dwelly.mock.transcript import build_transcript, render_text
+from dwelly.mock.webhooks import MockWebhooks, WebhookFaults
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,7 @@ CONTROL_PREFIX = "/_mock/"
 DEFAULT_LIMIT = 50
 
 MESSAGE_ID = web.RequestKey("message_id", str)
+WEBHOOKS = web.AppKey("webhooks", MockWebhooks)
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
@@ -139,6 +143,12 @@ class MockServer:
                 max_usd=settings.max_usd,
                 spent_usd=lambda: self.proxy.total_usd,
             )
+        try:
+            faults = WebhookFaults.parse(settings.webhook_faults)
+        except ValueError as error:
+            raise ConfigError(f"MOCK_WEBHOOK_FAULTS: {error}") from None
+        self.webhooks = MockWebhooks(clock.now, faults=faults)
+        mailbox.on_inbound = lambda m: self.webhooks.notify_received(m.id, m.thread_id)
         self.roles = {
             c.email.lower(): c.role for c in (scenario.contacts if scenario else [])
         }
@@ -154,6 +164,8 @@ class MockServer:
                 web.post("/messages", self.send_message),
                 web.get("/messages/{id}", self.read_message),
                 web.get("/contacts", self.find_contacts),
+                web.post("/subscriptions", self.subscribe),
+                web.get("/subscriptions", self.current_subscription),
                 web.post("/_mock/inbound", self.inbound),
                 web.post("/_mock/advance", self.advance),
                 web.get("/_mock/clock", self.read_clock),
@@ -164,7 +176,16 @@ class MockServer:
         )
         app.cleanup_ctx.append(self.proxy.lifespan)
         app.cleanup_ctx.append(self.rehearsal_lifespan)
+        app.cleanup_ctx.append(self.webhook_lifespan)
+        app[WEBHOOKS] = self.webhooks
         return app
+
+    async def webhook_lifespan(self, app: web.Application) -> AsyncIterator[None]:
+        """Give the webhooks an HTTP session for deliveries; cancel pending ones on shutdown."""
+        async with aiohttp.ClientSession() as session:
+            self.webhooks.session = session
+            yield
+            await self.webhooks.close()
 
     async def rehearsal_lifespan(self, app: web.Application) -> AsyncIterator[None]:
         """Run the rehearsal in the background while the app lives."""
@@ -252,6 +273,19 @@ class MockServer:
             request.query.get("email"), query_choice(request, "role", Role)
         )
         return model_response(ContactList(contacts=contacts))
+
+    async def subscribe(self, request: web.Request) -> web.Response:
+        """`POST /subscriptions`: one URL per mailbox, new secret, ping result in the answer."""
+        body = await read_body(request, Subscribe)
+        if not body.url.startswith(("http://", "https://")):
+            raise invalid("Invalid fields: url.")
+        return model_response(await self.webhooks.subscribe(body.url), 201)
+
+    async def current_subscription(self, request: web.Request) -> web.Response:
+        """`GET /subscriptions`."""
+        return model_response(
+            CurrentSubscription(subscription=self.webhooks.subscription)
+        )
 
     async def inbound(self, request: web.Request) -> web.Response:
         """`POST /_mock/inbound`: how a test or script plays a correspondent."""

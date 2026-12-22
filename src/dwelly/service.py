@@ -1,4 +1,4 @@
-"""Wiring of the agent service: settings, store, mailbox client, the sync loop, triage and the dispatcher.
+"""Wiring of the agent service: settings, store, mailbox client, sync loop, webhook route, triage, dispatcher.
 
 `dwelly.main()` calls `serve()`, which runs one `Service` until SIGINT or SIGTERM.
 """
@@ -12,6 +12,11 @@ from dwelly.agent.loop import AgentTiming, CaseAgent
 from dwelly.core.config import Settings
 from dwelly.mail.api import MailboxApi
 from dwelly.mail.sync import MailboxSync, SyncTiming
+from dwelly.mail.webhook import (
+    WebhookReceiver,
+    discover_tunnel_url,
+    register_webhook,
+)
 from dwelly.model.client import ModelClient
 from dwelly.store.store import Store
 from dwelly.triage.worker import Triage, TriageTiming
@@ -49,6 +54,7 @@ class Service:
         self.sync: MailboxSync | None = None
         self.triage: Triage | None = None
         self.dispatcher: Dispatcher | None = None
+        self.receiver: WebhookReceiver | None = None
 
     async def run(self) -> None:
         """Open the store, release stale claims, start polling; stays up until cancelled."""
@@ -87,6 +93,7 @@ class Service:
                     # reason is logged); the cabinet shows it.
                     async with asyncio.TaskGroup() as group:
                         group.create_task(self.sync.run())
+                        group.create_task(self.serve_webhook(api, self.sync))
                         group.create_task(self.triage.run())
                         if case_model is not None:
                             agent = CaseAgent(store, api, case_model, self.agent_timing)
@@ -100,6 +107,26 @@ class Service:
         finally:
             await store.close()
             logger.info("agent stopped")
+
+    async def serve_webhook(self, api: MailboxApi, sync: MailboxSync) -> None:
+        """Webhooks as a speed-up: route up first, then register; stays up until cancelled.
+
+        Without `WEBHOOK_URL` (or a tunnel to discover), or when the port cannot be bound, the agent polls alone (a warning).
+        Registration problems are handled (and logged) by `register_webhook`; none stops the agent.
+        """
+        url = self.settings.webhook_url
+        if url is None and self.settings.tunnel_metrics_url:
+            url = await discover_tunnel_url(self.settings.tunnel_metrics_url)
+        if url is None:
+            logger.warning("WEBHOOK_URL is not set: no webhook, polling only")
+            return
+        receiver = self.receiver = WebhookReceiver(sync.wake)
+        try:
+            async with receiver.serving(self.settings.webhook_port):
+                await register_webhook(api, receiver, url)
+                await asyncio.Event().wait()
+        except OSError as error:
+            logger.warning("webhook route could not start (%s); polling only", error)
 
 
 async def serve(settings: Settings) -> None:
