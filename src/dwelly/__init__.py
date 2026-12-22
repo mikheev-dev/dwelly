@@ -1,7 +1,8 @@
 """Dwelly: an AI agent that runs a lettings agency's mailbox over an HTTP API.
 
-Flow: `sync` polls the mailbox and writes new mail to Postgres (`store`); later phases add
-triage (link mail to cases) and a dispatcher that runs one case agent per case that needs work.
+Flow: `sync` polls the mailbox and writes new mail to Postgres (`store`); `triage` links each
+inbound email to a case (or opens one) and hands emergencies to the operator; a later phase adds
+a dispatcher that runs one case agent per case that needs work.
 The mock server (`dwelly.mock`) is a separate entry point that stands in for the API.
 
 Module map:
@@ -10,9 +11,13 @@ Module map:
 - `wire`: pydantic models of the mailbox API objects, time helpers
 - `api`: `MailboxApi`, the only HTTP client for the mailbox
 - `model_client`: `ModelClient`, the only caller of the language model; `fakes`: its test double
+- `policy`: the agency's rules (urgency, reply hours, hand-over topics, spend limit), pure
 - `store`, `schema.sql`: Postgres storage (`Store`) and its tables
 - `sync`: `MailboxSync`, the polling loop that stores new mail
-- `service`: wires settings, store, API client and sync; handles shutdown signals
+- `triage`: `TriagePrompt`, `TriageDecision` (pure rules), `TriageClassifier` (model call, no
+  database) and `Triage` (the worker over the untriaged mail)
+- `service`: wires settings, store, API client, sync and triage; handles shutdown signals
+- `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
 - `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`)
 """
 

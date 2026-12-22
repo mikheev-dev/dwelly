@@ -83,6 +83,10 @@ class Settings(EnvSettings):
     database_url: Annotated[
         SecretStr, Field(min_length=1, description="a PostgreSQL URL")
     ]
+    # The model for `Triage`; any id the model server accepts (the mock lists them).
+    triage_model: Annotated[str, Field(min_length=1, description="a model id")] = (
+        "anthropic/claude-haiku-5.5"
+    )
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
 

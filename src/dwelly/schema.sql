@@ -95,3 +95,20 @@ CREATE TABLE IF NOT EXISTS kv (
     key   text PRIMARY KEY,
     value text NOT NULL
 );
+
+-- Phase 4: the triage queue. An inbound message with `triaged_at` NULL still has to be triaged;
+-- `Store.apply_triage` sets it in the same transaction that creates or links the cases.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS triaged_at timestamptz;
+CREATE INDEX IF NOT EXISTS messages_untriaged_idx ON messages (date)
+    WHERE direction = 'inbound' AND triaged_at IS NULL;
+
+-- Review fixes: how often triage failed on this email (3 failures make an operator case), and a
+-- remark for the cabinet when triage applied nothing (e.g. an automatic reply that matched no case).
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS triage_attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS triage_note text;
+
+-- D19: triage found the email suspicious (tries to instruct the system, get other people's data or
+-- change payment details), and why. Replaces the first draft's `risk_flags` column (no data to keep).
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS suspicious boolean NOT NULL DEFAULT false;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS risk_reason text;
+ALTER TABLE messages DROP COLUMN IF EXISTS risk_flags;

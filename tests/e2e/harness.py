@@ -16,13 +16,15 @@ from aiohttp.test_utils import TestServer
 
 from dwelly.api import MailboxApi
 from dwelly.config import MockSettings, Settings
+from dwelly.fakes import FakeModelClient
 from dwelly.mock import build_app
 from dwelly.mock.server import CONTROL_PREFIX, error_response
 from dwelly.service import Service
-from dwelly.store import Store
+from dwelly.store import CaseView, Store
 from dwelly.sync import SyncTiming
+from dwelly.triage import TriageTiming
 from dwelly.wire import Message
-from tests.support import DbSchema
+from tests.support import DbSchema, RuleModel
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +40,15 @@ class Harness:
     `fail_mail_api*` and `restart_mock` break the mailbox, `restart_service` restarts the agent.
     """
 
-    def __init__(self, db: DbSchema, timing: SyncTiming = FAST) -> None:
+    def __init__(
+        self,
+        db: DbSchema,
+        timing: SyncTiming = FAST,
+        model: FakeModelClient | None = None,
+    ) -> None:
         self.db = db
         self.timing = timing
+        self.model = model or RuleModel()
         self.mock_settings = MockSettings(
             api_key=MAIL_KEY, control_key=CONTROL_KEY, ANTHROPIC_API_KEY="unused"
         )
@@ -58,10 +66,17 @@ class Harness:
     @classmethod
     @asynccontextmanager
     async def running(
-        cls, db: DbSchema, timing: SyncTiming = FAST
+        cls,
+        db: DbSchema,
+        timing: SyncTiming = FAST,
+        model: FakeModelClient | None = None,
     ) -> AsyncIterator[Harness]:
-        """Start mock and service; on exit stop them and close the store and sessions."""
-        harness = cls(db, timing)
+        """Start mock and service; on exit stop them and close the store and sessions.
+
+        `model` stands in for the language model; the default `RuleModel` files every
+        email as one routine case.
+        """
+        harness = cls(db, timing, model)
         harness.store = await Store.open(db.url, schema=db.schema)
         harness.http = aiohttp.ClientSession()
         await harness.start_mock()
@@ -136,7 +151,13 @@ class Harness:
         settings = Settings(
             base_url=self.base_url, api_key=MAIL_KEY, database_url=self.db.url
         )
-        self.service = Service(settings, schema=self.db.schema, timing=self.timing)
+        self.service = Service(
+            settings,
+            schema=self.db.schema,
+            timing=self.timing,
+            model=self.model,  # type: ignore[arg-type]
+            triage_timing=TriageTiming(interval_s=0.03),
+        )
         self.service_task = asyncio.create_task(self.service.run())
 
     async def stop_service(self) -> None:
@@ -184,10 +205,44 @@ class Harness:
         page = await self.api.list_page(direction="outbound")
         return page.messages
 
-    # TODO(phase 4): `case()`, and wire a `FakeModelClient` into the service once models are used.
-    async def case(self, *args: object, **kwargs: object) -> object:
-        """Stub: cases are created by `Triage` (phase 4), which fills this in."""
-        raise NotImplementedError("filled in by phase 4")
+    async def case(
+        self, party: str | None = None, title: str | None = None
+    ) -> CaseView | None:
+        """The one case whose party or title matches (None when there is none yet)."""
+        found = [
+            case
+            for case in await self.store.open_cases_for_triage()
+            if (party is None or any(p.email == party for p in case.parties))
+            and (title is None or title.lower() in case.title.lower())
+        ]
+        assert len(found) <= 1, f"several cases match: {[c.title for c in found]}"
+        return found[0] if found else None
+
+    async def wait_for_case(
+        self,
+        party: str | None = None,
+        title: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> CaseView:
+        """Wait until `case(party, title)` exists, then return it."""
+
+        async def exists() -> bool:
+            return await self.case(party, title) is not None
+
+        await self.wait_until(exists, timeout_s)
+        case = await self.case(party, title)
+        assert case is not None
+        return case
+
+    async def wait_triaged(self, count: int, timeout_s: float = 10.0) -> None:
+        """Wait until `count` emails are stored and none is left untriaged."""
+
+        async def done() -> bool:
+            return len(
+                await self.store.message_ids()
+            ) >= count and not await self.store.untriaged_inbound(count)
+
+        await self.wait_until(done, timeout_s)
 
     async def wait_until(
         self, condition: Callable[[], Awaitable[bool]], timeout_s: float = 10.0

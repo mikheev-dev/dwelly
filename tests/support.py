@@ -9,11 +9,19 @@ import secrets
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from dwelly.fakes import FakeCall, FakeModelClient
+from dwelly.model_client import CallRecord, Messages
+from dwelly.policy import Confidence, Topic, Urgency
 from dwelly.store import Store
+from dwelly.triage import Issue, TriageOutput
+from dwelly.wire import Address, Message, MessageHeaders, format_time
 
 DEFAULT_URL = "postgresql://dwelly:dwelly@127.0.0.1:5432/dwelly"
 NOT_RUNNING = "Postgres is not running: docker compose up -d db"
@@ -72,3 +80,86 @@ def schema_lifecycle() -> Iterator[DbSchema]:
         yield DbSchema(url, schema)
     finally:
         drop_schema(url, schema)
+
+
+# --- builders and fakes shared by the triage tests ---------------------------------------------
+
+T0 = datetime(2026, 4, 13, 9, 2, tzinfo=UTC)
+
+
+def build_message(
+    message_id: str,
+    sender: str = "aisha.rahman@example.com",
+    subject: str = "Help",
+    text: str = "Hello",
+    date: datetime = T0,
+    thread_id: str | None = None,
+    direction: str = "inbound",
+    to: str = "office@northgatelets.example",
+) -> Message:
+    """A wire `Message`; an outbound one goes from the agency (`to` is then the recipient)."""
+    agency = Address(email="office@northgatelets.example")
+    person = Address(email=sender if direction == "inbound" else to)
+    return Message(
+        id=message_id,
+        thread_id=thread_id or f"thr_{message_id}",
+        direction=direction,
+        from_=person if direction == "inbound" else agency,
+        to=[agency if direction == "inbound" else person],
+        cc=[],
+        subject=subject,
+        text=text,
+        date=format_time(date),
+        in_reply_to=None,
+        headers=MessageHeaders(
+            message_id=f"<{message_id}@x>", in_reply_to=None, references=[]
+        ),
+    )
+
+
+def build_issue(**changes: Any) -> Issue:
+    """A routine, high-confidence maintenance issue; override fields by keyword."""
+    fields: dict[str, Any] = {
+        "case_id": None,
+        "confidence": Confidence.HIGH,
+        "title": "Something",
+        "urgency": Urgency.ROUTINE,
+        "topic": Topic.MAINTENANCE,
+        "summary": "A summary",
+        "reason": "Because",
+    }
+    return Issue(**(fields | changes))
+
+
+class RuleModel(FakeModelClient):
+    """A fake model for tests that triage several emails at once.
+
+    Answers by the email's subject (the prompt has a `Subject: ...` line), so the order of
+    calls does not matter. Unknown subjects get `default`. `answers` can be changed mid-test.
+    """
+
+    def __init__(
+        self,
+        answers: dict[str, TriageOutput] | None = None,
+        default: Issue | None = None,
+    ) -> None:
+        super().__init__({})
+        self.answers = answers or {}
+        self.default = default or build_issue()
+        self.failing: dict[
+            str, Exception
+        ] = {}  # subject -> error raised for that email
+
+    async def json[T: BaseModel](
+        self, purpose: str, output: type[T], messages: Messages
+    ) -> tuple[T, CallRecord]:
+        self.calls.append(FakeCall(purpose, messages, output=output))
+        prompt = messages[-1]["content"]
+        for subject, error in self.failing.items():
+            if f"Subject: {subject}\n" in prompt:
+                raise error
+        for subject, answer in self.answers.items():
+            if f"Subject: {subject}\n" in prompt:
+                return answer, self.record(purpose, messages)  # type: ignore[return-value]
+        fallback = TriageOutput(auto_reply=False, issues=[self.default])
+        return fallback, self.record(purpose, messages)  # type: ignore[return-value]

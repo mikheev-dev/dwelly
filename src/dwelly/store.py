@@ -7,14 +7,15 @@ Methods are short transactions. Rows come back as small dataclasses or wire mode
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import resources
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import asyncpg
 
 from dwelly.model_client import CallRecord
+from dwelly.policy import Mail, Urgency, case_deadline, more_urgent
 from dwelly.wire import Message, parse_time
 
 logger = logging.getLogger(__name__)
@@ -22,11 +23,13 @@ logger = logging.getLogger(__name__)
 CURSOR_KEY = "cursor"
 # Events of these kinds make a case need a run (linked email, operator decision).
 RUN_EVENT_KINDS = ["email", "decision"]
-# Case urgency, most urgent first: the claim order. `schema.sql` has the same list in a CHECK;
-# a test keeps them equal. Phase 4's `policy.py` imports this.
-URGENCIES = ("emergency", "urgent", "routine")
+# Case urgency, most urgent first: the claim order. Defined by `policy.Urgency`; `schema.sql`
+# has the same list in a CHECK, and a test keeps them equal.
+URGENCIES = tuple(urgency.value for urgency in Urgency)
 # Any two sessions applying the schema take turns (a made-up constant key).
 SCHEMA_LOCK_KEY = 7_203_001
+# How long a closed case still counts as "open" for triage (a reply may reopen it).
+RECENTLY_CLOSED = "1 day"
 # Statuses the agent works on; `manual`, `needs_operator` and `closed` are not its cases.
 RUNNABLE_STATUSES = ["open", "waiting"]
 
@@ -40,6 +43,66 @@ class CaseRun:
     urgency: str
     deadline: datetime | None
     last_seq: int
+
+
+@dataclass(frozen=True)
+class Party:
+    """A person involved in a case; `role` and `name` are None for an unknown sender."""
+
+    email: str
+    role: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class CaseView:
+    """A case as triage and the cabinet read it: header, people and the threads it spans."""
+
+    id: int
+    title: str
+    urgency: str
+    status: str
+    summary: str
+    parties: list[Party]
+    property_id: str | None
+    thread_ids: list[str]
+    deadline: datetime | None
+    waiting_for: str | None
+
+
+@dataclass(frozen=True)
+class StoredEvent:
+    """An `events` row."""
+
+    seq: int
+    case_id: int
+    kind: str
+    text: str
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class CaseAction:
+    """One thing triage decided about an email, applied by `Store.apply_triage`.
+
+    kind "link": the email belongs to the case (`case_id`, or a new case when None): it is
+    linked, its sender added as a party, the urgency raised to `urgency` if that is higher, the
+    deadline recomputed and an `email` event added (a run-event). `title`, `summary` and
+    `property_id` are used only for a new case. `operator_reason` stops the case for a person.
+    kind "note": only a `note` event on the existing case; the email is not linked and the case
+    does not need a run (used for automatic replies).
+    """
+
+    case_id: int | None
+    urgency: str
+    kind: Literal["link", "note"] = "link"
+    title: str = ""
+    summary: str = ""
+    property_id: str | None = None
+    party: Party | None = None
+    text: str = ""
+    operator_reason: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -77,6 +140,44 @@ def strip_nul(value: Any) -> Any:
     if isinstance(value, dict):
         return {strip_nul(key): strip_nul(item) for key, item in value.items()}
     return value
+
+
+CASE_VIEW_SQL = """
+    SELECT c.id, c.title, c.urgency, c.status, c.summary, c.property_id, c.deadline,
+        c.waiting_for,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('email', p.email, 'role', p.role,
+                                                       'name', p.name) ORDER BY p.email)
+                  FROM case_parties p WHERE p.case_id = c.id), '[]') AS parties,
+        COALESCE((SELECT array_agg(DISTINCT m.thread_id ORDER BY m.thread_id)
+                  FROM case_messages cm JOIN messages m ON m.id = cm.message_id
+                  WHERE cm.case_id = c.id), '{}') AS thread_ids
+    FROM cases c"""
+
+
+def case_view(row: asyncpg.Record) -> CaseView:
+    """Build a `CaseView` from a `CASE_VIEW_SQL` row."""
+    return CaseView(
+        id=row["id"],
+        title=row["title"],
+        urgency=row["urgency"],
+        status=row["status"],
+        summary=row["summary"],
+        parties=[Party(**party) for party in row["parties"]],
+        property_id=row["property_id"],
+        thread_ids=list(row["thread_ids"]),
+        deadline=row["deadline"],
+        waiting_for=row["waiting_for"],
+    )
+
+
+def mail_of(row: asyncpg.Record) -> Mail:
+    """A stored message as the deadline rule sees it: who wrote it, or who it went to."""
+    body = row["body"]
+    if row["direction"] == "inbound":
+        parties = (body["from"]["email"],)
+    else:
+        parties = tuple(address["email"] for address in body["to"] + body["cc"])
+    return Mail(row["date"], row["direction"], parties)
 
 
 class Store:
@@ -288,6 +389,233 @@ class Store:
             "UPDATE cases SET claimed_by = NULL WHERE claimed_by IS NOT NULL"
         )
         return int(result.rsplit(" ", 1)[1])
+
+    # --- triage ---------------------------------------------------------------------------------
+
+    async def untriaged_inbound(self, limit: int) -> list[Message]:
+        """Inbound mail not triaged yet, oldest first. Outbound mail is never triaged."""
+        rows = await self.pool.fetch(
+            "SELECT body FROM messages WHERE direction = 'inbound' AND triaged_at IS NULL "
+            "ORDER BY date, id LIMIT $1",
+            limit,
+        )
+        return [Message.model_validate(row["body"]) for row in rows]
+
+    async def open_cases_for_triage(self) -> list[CaseView]:
+        """Cases triage may link mail to: every case but closed ones, plus those closed in the last day.
+
+        "Last day" is real time since the case last changed, not simulated time.
+        """
+        rows = await self.pool.fetch(
+            CASE_VIEW_SQL + " WHERE c.status <> 'closed' "
+            f"OR c.updated_at > now() - interval '{RECENTLY_CLOSED}' ORDER BY c.id"
+        )
+        return [case_view(row) for row in rows]
+
+    async def case(self, case_id: int) -> CaseView | None:
+        """One case as a `CaseView`, or None."""
+        row = await self.pool.fetchrow(CASE_VIEW_SQL + " WHERE c.id = $1", case_id)
+        return None if row is None else case_view(row)
+
+    async def case_events(self, case_id: int) -> list[StoredEvent]:
+        """A case's events, oldest first."""
+        rows = await self.pool.fetch(
+            "SELECT seq, case_id, kind, text, data FROM events WHERE case_id = $1 ORDER BY seq",
+            case_id,
+        )
+        return [StoredEvent(**dict(row)) for row in rows]
+
+    async def apply_triage(
+        self,
+        message_id: str,
+        actions: list[CaseAction],
+        note: str | None = None,
+        suspicious: bool = False,
+        risk_reason: str = "",
+    ) -> list[int] | None:
+        """Apply triage's decision for one email in one transaction and mark it triaged.
+
+        `note` is stored on the message (`triage_note`) and `suspicious` with `risk_reason` too (D19), for the cabinet and prompts. Actions are applied in
+        case id order (new cases first), so two emails touching the same cases lock them in the
+        same order. Returns the ids of the cases touched in that order. None (nothing applied) when
+        the email was already triaged. Any failure rolls everything back, `triaged_at` included,
+        so the email is simply triaged again.
+        """
+        case_ids: list[int] = []
+        async with self.pool.acquire() as connection, connection.transaction():
+            marked = await connection.fetchval(
+                "UPDATE messages SET triaged_at = now(), triage_note = $2, "
+                "suspicious = $3, risk_reason = $4 "
+                "WHERE id = $1 AND triaged_at IS NULL RETURNING id",
+                message_id,
+                note,
+                suspicious,
+                risk_reason or None,
+            )
+            if marked is None:
+                return None
+            sim_time = await connection.fetchval(
+                "SELECT date FROM messages WHERE id = $1", message_id
+            )
+            ordered = sorted(actions, key=lambda a: a.case_id or 0)
+            for action in ordered:
+                case_id = await self.apply_action(
+                    connection, message_id, sim_time, action
+                )
+                case_ids.append(case_id)
+        return case_ids
+
+    async def record_triage_failure(self, message_id: str) -> int:
+        """Count one failed triage attempt on an untriaged email; returns the new count."""
+        return await self.pool.fetchval(
+            "UPDATE messages SET triage_attempts = triage_attempts + 1 "
+            "WHERE id = $1 RETURNING triage_attempts",
+            message_id,
+        )
+
+    async def suspicion(self, message_id: str) -> tuple[bool, str | None]:
+        """Whether triage flagged the message as suspicious, and why (D19)."""
+        row = await self.pool.fetchrow(
+            "SELECT suspicious, risk_reason FROM messages WHERE id = $1", message_id
+        )
+        return (row["suspicious"], row["risk_reason"]) if row else (False, None)
+
+    async def triage_note(self, message_id: str) -> str | None:
+        """The remark triage left on a message, if any."""
+        return await self.pool.fetchval(
+            "SELECT triage_note FROM messages WHERE id = $1", message_id
+        )
+
+    async def apply_action(
+        self,
+        connection: asyncpg.Connection,
+        message_id: str,
+        sim_time: datetime,
+        action: CaseAction,
+    ) -> int:
+        """One `CaseAction` inside `apply_triage`'s transaction; returns the case id."""
+        data = {"message_id": message_id, **action.data}
+        if action.kind == "note":
+            assert action.case_id is not None, "a note needs a case"
+            await connection.execute(
+                "INSERT INTO events (case_id, kind, text, data, sim_time) "
+                "VALUES ($1, 'note', $2, $3, $4)",
+                action.case_id,
+                action.text,
+                data,
+                sim_time,
+            )
+            return action.case_id
+        case_id = action.case_id
+        if case_id is None:
+            case_id = await connection.fetchval(
+                "INSERT INTO cases (title, urgency, summary, property_id) "
+                "VALUES ($1, $2, $3, $4) RETURNING id",
+                action.title,
+                action.urgency,
+                action.summary,
+                action.property_id,
+            )
+        else:
+            await self.raise_urgency_and_reopen(connection, case_id, action.urgency)
+        await connection.execute(
+            "INSERT INTO case_messages (case_id, message_id, excerpt) VALUES ($1, $2, $3) "
+            "ON CONFLICT DO NOTHING",
+            case_id,
+            message_id,
+            action.summary,
+        )
+        if action.party is not None:
+            await connection.execute(
+                "INSERT INTO case_parties (case_id, email, role, name) VALUES ($1, $2, $3, $4) "
+                "ON CONFLICT DO NOTHING",
+                case_id,
+                action.party.email,
+                action.party.role,
+                action.party.name,
+            )
+        await connection.execute(
+            "INSERT INTO events (case_id, kind, text, data, sim_time) "
+            "VALUES ($1, 'email', $2, $3, $4)",
+            case_id,
+            action.text,
+            data,
+            sim_time,
+        )
+        if action.operator_reason is not None:
+            await self.hand_to_operator(
+                connection, case_id, action.operator_reason, sim_time
+            )
+        await self.write_deadline(connection, case_id)
+        return case_id
+
+    async def raise_urgency_and_reopen(
+        self, connection: asyncpg.Connection, case_id: int, urgency: str
+    ) -> None:
+        """Urgency goes up, never down; a closed case reopens, a waiting one is open again.
+
+        `needs_operator` and `manual` stay as they are: a person owns those.
+        """
+        row = await connection.fetchrow(
+            "SELECT urgency, status FROM cases WHERE id = $1 FOR UPDATE", case_id
+        )
+        if row is None:
+            raise LookupError(f"case {case_id} does not exist")
+        reopened = row["status"] in ("closed", "waiting")
+        status = "open" if reopened else row["status"]
+        await connection.execute(
+            "UPDATE cases SET urgency = $2, status = $3, updated_at = now(), "
+            "waiting_for = CASE WHEN $4 THEN NULL ELSE waiting_for END WHERE id = $1",
+            case_id,
+            more_urgent(row["urgency"], urgency).value,
+            status,
+            reopened,
+        )
+
+    async def hand_to_operator(
+        self,
+        connection: asyncpg.Connection,
+        case_id: int,
+        reason: str,
+        sim_time: datetime,
+    ) -> None:
+        """Stop the case for a person with a reason (not for a case the operator took over)."""
+        await connection.execute(
+            "UPDATE cases SET status = 'needs_operator', waiting_for = $2, updated_at = now() "
+            "WHERE id = $1 AND status <> 'manual'",
+            case_id,
+            reason,
+        )
+        await connection.execute(
+            "INSERT INTO events (case_id, kind, text, sim_time) VALUES ($1, 'handover', $2, $3)",
+            case_id,
+            reason,
+            sim_time,
+        )
+
+    async def write_deadline(
+        self, connection: asyncpg.Connection, case_id: int
+    ) -> None:
+        """Recompute `cases.deadline` from the case's mail (the mail is the truth, the column a cache)."""
+        urgency = await connection.fetchval(
+            "SELECT urgency FROM cases WHERE id = $1", case_id
+        )
+        rows = await connection.fetch(
+            "SELECT m.direction, m.date, m.body FROM case_messages cm "
+            "JOIN messages m ON m.id = cm.message_id WHERE cm.case_id = $1",
+            case_id,
+        )
+        mails = [mail_of(row) for row in rows]
+        await connection.execute(
+            "UPDATE cases SET deadline = $2 WHERE id = $1",
+            case_id,
+            case_deadline(mails, urgency),
+        )
+
+    async def refresh_deadline(self, case_id: int) -> None:
+        """Recompute a case's deadline; call when its mail changes (a reply was sent)."""
+        async with self.pool.acquire() as connection:
+            await self.write_deadline(connection, case_id)
 
     # --- model calls ---------------------------------------------------------------------------
 

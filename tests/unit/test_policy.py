@@ -1,0 +1,152 @@
+"""`policy`: reply hours, deadlines, the spend rule and the rules text for prompts."""
+
+import ast
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from dwelly import policy
+from dwelly.policy import (
+    HANDOVER_TOPICS,
+    REPLY_HOURS,
+    Mail,
+    Topic,
+    Urgency,
+    case_deadline,
+    deadline,
+    more_urgent,
+    rules_text,
+    spend_needs_approval,
+)
+from dwelly.store import URGENCIES
+
+T0 = datetime(2026, 4, 13, 9, 2, tzinfo=UTC)
+A = "aisha@example.com"
+B = "peter@example.com"
+
+
+def inbound(party: str, minutes: int) -> Mail:
+    return Mail(T0 + timedelta(minutes=minutes), "inbound", (party,))
+
+
+def outbound(party: str, minutes: int) -> Mail:
+    return Mail(T0 + timedelta(minutes=minutes), "outbound", (party,))
+
+
+def test_urgency_values_equal_the_store_list_in_claim_order() -> None:
+    assert tuple(urgency.value for urgency in Urgency) == URGENCIES
+
+
+def test_reply_hours_per_urgency() -> None:
+    assert REPLY_HOURS[Urgency.URGENT] == 4
+    assert REPLY_HOURS[Urgency.ROUTINE] == 24
+    assert REPLY_HOURS[Urgency.EMERGENCY] == 0
+
+
+def test_deadline_is_received_plus_reply_hours() -> None:
+    assert deadline(T0, Urgency.URGENT) == datetime(2026, 4, 13, 13, 2, tzinfo=UTC)
+    assert deadline(T0, Urgency.ROUTINE) == T0 + timedelta(hours=24)
+
+
+def test_more_urgent_picks_the_higher_urgency() -> None:
+    assert more_urgent(Urgency.ROUTINE, Urgency.URGENT) == Urgency.URGENT
+    assert more_urgent("emergency", "urgent") == Urgency.EMERGENCY
+    assert more_urgent("routine", "routine") == Urgency.ROUTINE
+
+
+def test_case_deadline_uses_the_oldest_unanswered_mail_of_the_case() -> None:
+    mails = [inbound(A, 30), inbound(B, 0)]
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=4)
+
+
+def test_case_deadline_oldest_unanswered_message_of_one_party_counts() -> None:
+    mails = [inbound(A, 0), inbound(A, 60)]
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(hours=4)
+
+
+def test_a_reply_resets_only_that_partys_clock() -> None:
+    mails = [inbound(A, 0), inbound(B, 30), outbound(A, 60)]
+    assert case_deadline(mails, Urgency.URGENT) == T0 + timedelta(minutes=30, hours=4)
+
+
+def test_a_new_mail_after_a_reply_starts_a_new_clock() -> None:
+    mails = [inbound(A, 0), outbound(A, 60), inbound(A, 120)]
+    assert case_deadline(mails, Urgency.ROUTINE) == T0 + timedelta(hours=26)
+
+
+def test_nothing_unanswered_means_no_deadline() -> None:
+    assert case_deadline([inbound(A, 0), outbound(A, 5)], Urgency.URGENT) is None
+    assert case_deadline([], Urgency.URGENT) is None
+
+
+def test_one_reply_to_several_recipients_answers_all_of_them() -> None:
+    mails = [
+        inbound(A, 0),
+        inbound(B, 10),
+        Mail(T0 + timedelta(hours=1), "outbound", (A, B)),
+    ]
+    assert case_deadline(mails, Urgency.URGENT) is None
+
+
+def test_order_of_the_list_does_not_matter() -> None:
+    mails = [outbound(A, 60), inbound(A, 0)]
+    assert case_deadline(mails, Urgency.URGENT) is None
+
+
+def test_spend_at_the_limit_needs_no_approval_above_it_does() -> None:
+    assert not spend_needs_approval(199.99, 200)
+    assert not spend_needs_approval(200, 200)
+    assert spend_needs_approval(200.01, 200)
+    assert spend_needs_approval(290, 200)
+
+
+def test_handover_topics_are_legal_complaint_and_payment() -> None:
+    assert HANDOVER_TOPICS == {
+        Topic.LEGAL,
+        Topic.AGENCY_COMPLAINT,
+        Topic.PAYMENT_DISPUTE,
+    }
+
+
+def test_rules_text_contains_every_rule() -> None:
+    text = rules_text()
+    for urgency in Urgency:
+        assert urgency.value in text
+    assert "4 hours" in text and "24 hours" in text
+    for topic in HANDOVER_TOPICS:
+        assert topic.value in text
+    assert "personal data" in text.lower()
+    assert "not sure" in text.lower()
+    assert "limit" in text.lower()
+
+
+def test_policy_imports_only_pure_standard_library_modules() -> None:
+    tree = ast.parse(Path(policy.__file__).read_text())
+    imported = {
+        (node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (node.names if isinstance(node, ast.Import) else [node])
+        if not (isinstance(node, ast.ImportFrom) and node.module is None)
+    }
+    assert imported <= {"collections", "dataclasses", "datetime", "enum", "typing"}
+
+
+def test_rules_text_has_one_suspicious_rule_and_no_categories() -> None:
+    text = rules_text()
+    assert "suspicious" in text
+    assert "pressure" not in text.lower()
+    assert not hasattr(policy, "RiskFlag")
+
+
+def test_rules_text_makes_an_explicit_legal_threat_a_legal_topic() -> None:
+    text = rules_text()
+    assert "threat of legal action" in text
+    assert "lawyer" in text and "court" in text
+
+
+def test_rules_text_says_a_party_writing_on_the_same_subject_continues_the_case() -> (
+    None
+):
+    text = rules_text().lower()
+    assert "party of an open case" in text
+    assert "continues that case" in text

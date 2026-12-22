@@ -11,6 +11,7 @@ ENV_NAMES = (
     "BASE_URL",
     "API_KEY",
     "DATABASE_URL",
+    "TRIAGE_MODEL",
     "DWELLY_STATE_DIR",
     "LOG_LEVEL",
     "MOCK_HOST",
@@ -82,6 +83,7 @@ def test_settings_defaults_and_trailing_slash_stripped(
     assert settings.api_key.get_secret_value() == "k"
     assert settings.state_dir == Path(".state")
     assert settings.log_level == "INFO"
+    assert settings.triage_model == "anthropic/claude-haiku-5.5"
 
 
 def test_settings_overrides(env: pytest.MonkeyPatch) -> None:
@@ -204,3 +206,14 @@ def test_mock_main_refuses_to_start_without_the_upstream_key(
     with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
         main()
     assert not (tmp_path / "logs").exists()  # failed before logging was set up
+
+
+def test_triage_model_is_read_from_triage_model(env: pytest.MonkeyPatch) -> None:
+    set_env(
+        env,
+        BASE_URL="http://x",
+        API_KEY="k",
+        DATABASE_URL=DB_URL,
+        TRIAGE_MODEL="anthropic/claude-sonnet-5.5",
+    )
+    assert Settings.load().triage_model == "anthropic/claude-sonnet-5.5"
