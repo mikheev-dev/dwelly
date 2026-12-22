@@ -25,7 +25,8 @@ CURSOR_KEY = "cursor"
 POLLED_KEY = (
     "polled_at"  # real time the last stored poll started, for `reconcile_sends`
 )
-# Events of these kinds make a case need a run (linked email, operator decision).
+# Events of these kinds make a case need a run (linked email, operator decision; the cabinet
+# writes `operator_decision`).
 RUN_EVENT_KINDS = ["email", "decision", "operator_decision"]
 # Case urgency, most urgent first: the claim order. Defined by `policy.Urgency`; `schema.sql`
 # has the same list in a CHECK, and a test keeps them equal.

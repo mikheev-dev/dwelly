@@ -19,6 +19,8 @@ Module map:
 - `guards`: `Guards`, the hard rules the case agent's tools enforce (pure checks returning a refusal text)
 - `case_prompt`: `CasePrompt`, `strip_quoted`: the case agent's prompt from case data (pure)
 - `agent`: `Toolbox`, the case agent's tools with their schemas (the tool loop comes with phase 5b)
+- `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
+  (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
 - `service`: wires settings, store, API client, sync and triage; handles shutdown signals
 - `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
 - `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`)

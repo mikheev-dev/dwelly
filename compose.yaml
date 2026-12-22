@@ -40,7 +40,6 @@ services:
       BASE_URL: http://mock:8090
       API_KEY: mocked
       DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
-    # The cabinet (phase 6) will listen on 8092.
     volumes:
       - ./src:/app/src
       - ./.state:/app/.state
@@ -49,3 +48,25 @@ services:
         condition: service_healthy
       mock:
         condition: service_started
+
+  # The operator cabinet (phase 6): talks only to Postgres; open http://127.0.0.1:8092
+  cabinet:
+    build: .
+    command:
+      - streamlit
+      - run
+      - src/dwelly/cabinet/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8092
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://dwelly:dwelly@db:5432/dwelly
+    ports:
+      - "127.0.0.1:8092:8092"
+    volumes:
+      - ./src:/app/src
+    depends_on:
+      db:
+        condition: service_healthy
