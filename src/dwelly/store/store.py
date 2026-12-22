@@ -765,6 +765,26 @@ class Store:
             {"message_id": message_id, "approver": approver, "amount": amount},
         )
 
+    async def record_authorisation(
+        self,
+        case_id: int,
+        contractor: str,
+        amount: float | None,
+        basis: str,
+        text: str,
+    ) -> int:
+        """Record that a contractor was told to do the work (`authorise_work`); returns the `seq`.
+
+        Stamped with the sim time (the go-ahead email was just stored), so run checks can order it.
+        """
+        return await self.add_event(
+            case_id,
+            "authorised",
+            text,
+            {"contractor": contractor, "amount": amount, "basis": basis},
+            sim_time=await self.sim_now(),
+        )
+
     async def end_run(
         self,
         case_id: int,

@@ -1,11 +1,29 @@
-"""Quotes and approvals of a case, read from its events: pure functions, no database.
+"""Quotes, approvals and authorisations of a case, read from its events: pure functions, no database.
 
-The spend guard needs two numbers for a send to a contractor: that contractor's latest recorded
-quote and the largest approval recorded after it. Both come from one list of events
-(`Store.case_events`), so a check reads the events once.
+The spend rules work on one list of events (`Store.case_events`): a contractor's latest recorded
+quote, the largest approval recorded after it, and `authorisation_for`, the state check of the
+`authorise_work` tool (may this contractor be told to do the work now?). `is_authorised` tells the
+toolbox whether ordinary mail to a contractor still needs the go-ahead judge.
 """
 
+from dataclasses import dataclass
+from typing import Literal
+
+from dwelly.agent.guards import format_amount
+from dwelly.policy import approval_covers, spend_needs_approval
 from dwelly.store.records import StoredApproval, StoredEvent, StoredQuote
+
+Basis = Literal["within_limit", "landlord_approval", "operator_emergency"]
+# Operator decisions that tell the agent to act (a `decline`, `send_text` or `close` does not).
+ACTING_DECISIONS = ("instruction", "approve")
+
+
+@dataclass(frozen=True)
+class Authorisation:
+    """Why work may go ahead: the amount authorised (None in an emergency without a quote) and the basis."""
+
+    amount: float | None
+    basis: Basis
 
 
 def recorded_quotes(events: list[StoredEvent]) -> list[StoredQuote]:
@@ -42,15 +60,85 @@ def effective_approvals(events: list[StoredEvent]) -> list[StoredApproval]:
     return found
 
 
+def latest_quote_of(events: list[StoredEvent], contractor: str) -> StoredQuote | None:
+    """The contractor's most recent recorded quote, or None."""
+    quotes = [
+        q for q in recorded_quotes(events) if q.contractor.lower() == contractor.lower()
+    ]
+    return quotes[-1] if quotes else None
+
+
 def quote_and_approval_for(
     events: list[StoredEvent], contractor: str
 ) -> tuple[float | None, float | None]:
     """The contractor's latest quote and the largest approval recorded after it; (None, None) without a quote."""
-    quotes = [
-        q for q in recorded_quotes(events) if q.contractor.lower() == contractor.lower()
-    ]
-    if not quotes:
+    latest = latest_quote_of(events, contractor)
+    if latest is None:
         return None, None
-    latest = quotes[-1]
     later = [a.amount for a in effective_approvals(events) if a.seq > latest.seq]
     return latest.amount, max(later, default=None)
+
+
+def operator_instructs(events: list[StoredEvent]) -> bool:
+    """The latest operator decision tells the agent to act (`instruction` or `approve`)."""
+    decisions = [e for e in events if e.kind == "operator_decision"]
+    return bool(decisions) and decisions[-1].data.get("kind") in ACTING_DECISIONS
+
+
+def authorisation_for(
+    events: list[StoredEvent], contractor: str, limit: float | None, emergency: bool
+) -> Authorisation | str:
+    """May `contractor` be told to do the work now? An `Authorisation`, or the refusal text for the model.
+
+    Allowed: an emergency whose latest operator decision tells the agent to act (no quote needed);
+    the contractor's latest quote within `limit`; or an approval recorded after that quote that
+    covers it (the landlord's, or an operator `approve`).
+    """
+    quote, approved = quote_and_approval_for(events, contractor)
+    if emergency and operator_instructs(events):
+        return Authorisation(quote, "operator_emergency")
+    if quote is None:
+        return (
+            f"Refused: no quote from {contractor} is recorded, so the cost is unknown. Ask for "
+            "the price first (send_email), then record_quote; authorise the work after that."
+        )
+    if limit is not None and not spend_needs_approval(quote, limit):
+        return Authorisation(quote, "within_limit")
+    if approved is not None and approval_covers(approved, quote):
+        return Authorisation(quote, "landlord_approval")
+    if limit is None:
+        return (
+            "Refused: the property's approval limit is unknown, so work cannot be "
+            "authorised. Use hand_over."
+        )
+    given = [a.amount for a in effective_approvals(events)]
+    if given:
+        return (
+            f"Refused: the recorded approval of £{format_amount(max(given))} does not cover "
+            f"the current quote of £{format_amount(quote)} (the quote is newer or higher). "
+            "Ask the landlord to approve the current quote, then record_approval."
+        )
+    return (
+        f"Refused: the quote of £{format_amount(quote)} is above the property's limit of "
+        f"£{format_amount(limit)} and no approval is recorded. Do not authorise the work yet: "
+        "ask the landlord, then record_approval."
+    )
+
+
+def is_authorised(events: list[StoredEvent], contractor: str) -> bool:
+    """An `authorised` event for the contractor exists after its latest quote (any, without a quote)."""
+    latest = latest_quote_of(events, contractor)
+    since = latest.seq if latest else 0
+    return any(
+        e.kind == "authorised"
+        and e.seq > since
+        and e.data.get("contractor", "").lower() == contractor.lower()
+        for e in events
+    )
+
+
+def authorised_text(name: str, authorisation: Authorisation) -> str:
+    """The `authorised` event text: "Keyline, £290, basis: landlord approval"."""
+    amount = authorisation.amount
+    price = f"£{format_amount(amount)}" if amount is not None else "no quote"
+    return f"{name}, {price}, basis: {authorisation.basis.replace('_', ' ')}"

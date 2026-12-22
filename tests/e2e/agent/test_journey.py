@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from dwelly.agent.tools import (
+    AuthoriseWork,
     Close,
     HandOver,
     LandlordOf,
@@ -121,8 +122,8 @@ async def test_the_lock_case_from_aishas_email_to_close(db: DbSchema) -> None:
             RecordApproval(message_id=email_id(m, PETER), amount=240)
         ),
         lambda m: tool_message(
-            SendEmail(
-                to=KEYLINE,
+            AuthoriseWork(
+                contractor=KEYLINE,
                 in_reply_to=email_id(m, KEYLINE),
                 text="Please go ahead and book the cylinder replacement for today.",
             ),
@@ -180,6 +181,7 @@ async def test_the_lock_case_from_aishas_email_to_close(db: DbSchema) -> None:
         assert len(runs) == 4
         events = [e.kind for e in await h.store.case_events(case_id)]
         assert events.count("sent") == 5 and "approval" in events
+        assert "authorised" in events
 
 
 # --- resilience -------------------------------------------------------------------------------------

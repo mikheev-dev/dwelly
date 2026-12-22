@@ -22,7 +22,7 @@ Module map:
   `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`, `KnownFacts`, `strip_quoted`),
   `loop` (`CaseAgent`, `RunState`, `RunResult`: one run top to bottom, its `gate`; diagram in its docstring),
   `staff` (`StaffDecisions`: operator `send_text` / `close` done by code), `outbox` (`Outbox`: the one
-  safe send, D20), `spend` (quotes and approvals from events, pure), `acks` (`EmergencyAcks`: the fixed
+  safe send, D20), `spend` (quotes and approvals from events, pure), `judge` (`ContractorJudge`: Haiku backstop on mail to a contractor not yet authorised), `acks` (`EmergencyAcks`: the fixed
   emergency acknowledgement), `dispatcher` (`Dispatcher`: one poll = acks, silence, claims and runs)
 - `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)

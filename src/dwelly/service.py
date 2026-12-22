@@ -8,6 +8,7 @@ import logging
 import signal
 
 from dwelly.agent.dispatcher import Dispatcher, DispatcherTiming
+from dwelly.agent.judge import ContractorJudge
 from dwelly.agent.loop import AgentTiming, CaseAgent
 from dwelly.core.config import Settings
 from dwelly.mail.api import MailboxApi
@@ -29,7 +30,9 @@ class Service:
 
     `run()` ends by cancellation and closes both. The other arguments are for tests: `model`
     replaces the triage `ModelClient` built from the settings and `case_model` the case agent's.
-    When a test gives `model` but no `case_model` no dispatcher runs (sync and triage only).
+    When a test gives `model` but no `case_model` no dispatcher runs (sync and triage only). The
+    contractor judge (`JUDGE_MODEL`) is built only with the case model from the settings, so a test's
+    scripted case model runs without one.
     """
 
     def __init__(
@@ -74,11 +77,16 @@ class Service:
                 )
                 own.append(model)
             case_model = self.case_model
+            judge: ContractorJudge | None = None
             if case_model is None and self.model is None:
                 case_model = ModelClient(
                     self.settings.base_url, api_key, self.settings.case_model
                 )
-                own.append(case_model)
+                judge_model = ModelClient(
+                    self.settings.base_url, api_key, self.settings.judge_model
+                )
+                own += [case_model, judge_model]
+                judge = ContractorJudge(judge_model)
             try:
                 async with MailboxApi(self.settings.base_url, api_key) as api:
                     self.sync = MailboxSync(store, api, self.timing)
@@ -96,7 +104,9 @@ class Service:
                         group.create_task(self.serve_webhook(api, self.sync))
                         group.create_task(self.triage.run())
                         if case_model is not None:
-                            agent = CaseAgent(store, api, case_model, self.agent_timing)
+                            agent = CaseAgent(
+                                store, api, case_model, self.agent_timing, judge
+                            )
                             self.dispatcher = Dispatcher(
                                 store, api, agent, self.dispatcher_timing
                             )

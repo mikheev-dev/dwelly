@@ -8,11 +8,15 @@ from typing import Any
 
 from openai.types.chat import ParsedChatCompletionMessage
 
+from dwelly.agent.judge import PURPOSE as JUDGE
+from dwelly.agent.judge import ContractorJudge, JudgeVerdict
 from dwelly.agent.loop import STALE, TAKEN, AgentTiming, CaseAgent, RunResult, RunState
 from dwelly.agent.tools import (
+    AuthoriseWork,
     Close,
     FindContact,
     HandOver,
+    ListContractors,
     SendEmail,
     WaitFor,
 )
@@ -650,3 +654,64 @@ async def test_known_facts_are_in_the_first_prompt_and_the_landlord_needs_no_loo
         assert "spending limit £200 per request" in first
         (mail,) = (await h.api.list_page(direction="outbound")).messages
         assert mail.to[0].email == PETER
+
+
+# --- authorise_work and the judge (phase 5e) ---------------------------------------------------------
+
+
+async def test_the_operator_emergency_journey_authorises_a_contractor_without_a_quote(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        await h.inbound(AISHA, "Water is pouring in!", urgency="emergency")
+        await decide(h, "instruction", "Send Keyline now, the tenant is home.")
+        agent, model = agent_for(
+            h,
+            tool_message(ListContractors(trade="locks")),
+            tool_message(
+                AuthoriseWork(
+                    contractor=KEYLINE,
+                    subject="Emergency at Flat 2, 31 Orchard Lane",
+                    text="Please attend now; the tenant is home.",
+                )
+            ),
+            tool_message(WaitFor(party=KEYLINE, what="arrival", summary="Sent.")),
+        )
+        result = await agent.run(h.case_id, "run-1")
+        assert result.handled
+        (mail,) = (await h.api.list_page(direction="outbound")).messages
+        assert mail.to[0].email == KEYLINE
+        events = [
+            e for e in await h.store.case_events(h.case_id) if e.kind == "authorised"
+        ]
+        assert [e.data["basis"] for e in events] == ["operator_emergency"]
+        assert len(model.calls) == 3
+
+
+async def test_the_agent_hands_its_judge_to_the_toolbox(db: DbSchema) -> None:
+    async with lab(db) as h:
+        judging = FakeModelClient(
+            {JUDGE: [JudgeVerdict(authorises=True, reason="It books a visit.")]}
+        )
+        model = FakeModelClient(
+            {
+                PURPOSE: [
+                    tool_message(ListContractors(trade="locks")),
+                    tool_message(
+                        SendEmail(to=KEYLINE, text="Come at 2pm.", subject="Door")
+                    ),
+                    wait_for_aisha(),
+                ]
+            }
+        )
+        agent = CaseAgent(
+            h.store,
+            h.api,
+            model,
+            FAST,
+            judge=ContractorJudge(judging),  # type: ignore[arg-type]
+        )
+        await agent.run(h.case_id, "run-1")
+        assert len(judging.calls) == 1
+        assert (await h.api.list_page(direction="outbound")).messages == []
+        assert "use authorise_work" in prompt_text(model, 2)

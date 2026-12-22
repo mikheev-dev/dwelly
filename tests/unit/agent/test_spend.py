@@ -1,7 +1,11 @@
-"""Quotes and approvals from a case's events (`agent.spend`), pure: the operator-approval rule included."""
+"""Quotes, approvals and authorisations from a case's events (`agent.spend`), pure: the operator rules included."""
 
 from dwelly.agent.spend import (
+    Authorisation,
+    authorisation_for,
+    authorised_text,
     effective_approvals,
+    is_authorised,
     quote_and_approval_for,
     recorded_quotes,
 )
@@ -73,3 +77,102 @@ def test_quote_and_approval_for_take_the_contractors_latest_quote_and_a_later_ap
     )
     assert quote_and_approval_for(events, ROWAN) == (90.0, None)
     assert quote_and_approval_for(events, "nobody@example.com") == (None, None)
+
+
+# --- authorise_work: the state check -------------------------------------------------------------
+
+LIMIT = 200.0
+
+
+def authorised(seq: int, contractor: str = KEYLINE) -> StoredEvent:
+    data = {"contractor": contractor, "amount": 240.0, "basis": "landlord_approval"}
+    return StoredEvent(seq, 1, "authorised", "", data)
+
+
+def authorise(
+    events: list[StoredEvent], limit: float | None = LIMIT, emergency: bool = False
+) -> Authorisation | str:
+    return authorisation_for(events, KEYLINE, limit, emergency)
+
+
+def test_a_quote_within_the_limit_is_authorised() -> None:
+    assert authorise([quote(1, 150.0)]) == Authorisation(150.0, "within_limit")
+    assert authorise([quote(1, 200.0)]) == Authorisation(200.0, "within_limit")
+
+
+def test_a_quote_over_the_limit_needs_a_covering_approval_newer_than_the_quote() -> (
+    None
+):
+    assert authorise([quote(1, 240.0), approval(2, 240.0)]) == Authorisation(
+        240.0, "landlord_approval"
+    )
+    assert authorise([quote(1, 240.0), decision(2, "approve")]) == Authorisation(
+        240.0, "landlord_approval"
+    )  # the operator's approve counts as the landlord's
+
+
+def test_over_the_limit_without_an_approval_is_refused() -> None:
+    refusal = authorise([quote(1, 240.0)])
+    assert isinstance(refusal, str) and refusal.startswith("Refused:")
+    assert "240" in refusal and "200" in refusal and "record_approval" in refusal
+
+
+def test_an_approval_does_not_cover_a_revised_quote() -> None:
+    older = authorise([quote(1, 240.0), approval(2, 240.0), quote(3, 290.0)])
+    smaller = authorise([quote(1, 290.0), approval(2, 240.0)])
+    for refusal in (older, smaller):
+        assert isinstance(refusal, str) and "does not cover" in refusal
+        assert "290" in refusal
+
+
+def test_without_a_quote_the_price_comes_first() -> None:
+    refusal = authorise([])
+    assert isinstance(refusal, str) and "price first" in refusal
+    other = authorise([quote(1, 90.0, contractor=ROWAN)])  # another contractor's quote
+    assert isinstance(other, str) and "price first" in other
+
+
+def test_an_unknown_limit_is_refused_unless_an_approval_covers_the_quote() -> None:
+    refusal = authorise([quote(1, 150.0)], limit=None)
+    assert isinstance(refusal, str) and "limit is unknown" in refusal
+    assert authorise([quote(1, 150.0), approval(2, 150.0)], limit=None) == (
+        Authorisation(150.0, "landlord_approval")
+    )
+
+
+def test_an_emergency_with_an_operator_instruction_needs_no_quote() -> None:
+    told = [decision(1, "instruction")]
+    assert authorise(told, emergency=True) == Authorisation(None, "operator_emergency")
+    assert authorise([quote(1, 400.0), *[decision(2, "approve")]], emergency=True) == (
+        Authorisation(400.0, "operator_emergency")
+    )
+
+
+def test_an_emergency_without_an_operator_instruction_is_refused() -> None:
+    assert isinstance(authorise([], emergency=True), str)
+    declined = [decision(1, "instruction"), decision(2, "decline")]
+    assert isinstance(authorise(declined, emergency=True), str)  # the latest decides
+
+
+def test_an_operator_instruction_without_a_quote_outside_an_emergency_is_refused() -> (
+    None
+):
+    refusal = authorise([decision(1, "instruction")])
+    assert isinstance(refusal, str) and "price first" in refusal
+
+
+def test_authorised_means_an_authorised_event_after_the_contractors_latest_quote() -> (
+    None
+):
+    assert not is_authorised([quote(1, 240.0)], KEYLINE)
+    assert is_authorised([quote(1, 240.0), authorised(2)], KEYLINE.upper())
+    assert not is_authorised([authorised(1), quote(2, 290.0)], KEYLINE)  # a new quote
+    assert not is_authorised([quote(1, 90.0), authorised(2, ROWAN)], KEYLINE)
+    assert is_authorised([authorised(1)], KEYLINE)  # an emergency without a quote
+
+
+def test_the_authorised_text_names_the_contractor_amount_and_basis() -> None:
+    text = authorised_text("Keyline", Authorisation(290.0, "landlord_approval"))
+    assert text == "Keyline, £290, basis: landlord approval"
+    text = authorised_text("Brookside", Authorisation(None, "operator_emergency"))
+    assert text == "Brookside, no quote, basis: operator emergency"

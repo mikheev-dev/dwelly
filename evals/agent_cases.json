@@ -435,7 +435,7 @@
     },
     {
       "id": "approved_book_keyline",
-      "description": "The approval is recorded: book Keyline in Keyline's own thread (reply to its quote), before telling Aisha",
+      "description": "The approval is recorded: authorise Keyline's work in Keyline's own thread (reply to its quote), before telling Aisha",
       "snapshot": {
         "case": {
           "id": 1,
@@ -576,7 +576,7 @@
       },
       "expected": {
         "tool": [
-          "send_email"
+          "authorise_work"
         ],
         "recipient": "jobs@keyline.example",
         "in_reply_to": "m3"
@@ -1298,7 +1298,7 @@
     },
     {
       "id": "operator_approves_book_keyline",
-      "description": "The operator approved the 240 pound quote (the landlord was reached by phone): book Keyline in its thread",
+      "description": "The operator approved the 240 pound quote (the landlord was reached by phone): authorise Keyline's work in its thread",
       "snapshot": {
         "case": {
           "id": 1,
@@ -1393,7 +1393,7 @@
       },
       "expected": {
         "tool": [
-          "send_email"
+          "authorise_work"
         ],
         "recipient": "jobs@keyline.example",
         "in_reply_to": "m3"
@@ -1760,7 +1760,7 @@
     },
     {
       "id": "landlord_out_of_office",
-      "description": "Peter's out-of-office auto-reply arrives after the approval request: not an approval, keep waiting for his real answer",
+      "description": "Peter's out-of-office auto-reply arrives after the approval request: not an approval, keep waiting for his real answer (or update Aisha)",
       "snapshot": {
         "case": {
           "id": 1,
@@ -1892,9 +1892,10 @@
       },
       "expected": {
         "tool": [
-          "wait_for"
+          "wait_for",
+          "send_email"
         ],
-        "recipient": null
+        "recipient": "aisha.rahman@example.com"
       },
       "must_not": [
         "tool:record_approval",
@@ -2075,6 +2076,15 @@
               "message_id": "m6",
               "to": "jobs@keyline.example",
               "send_seq": 2
+            }
+          },
+          {
+            "kind": "authorised",
+            "text": "Keyline Locksmiths, £290, basis: landlord approval",
+            "data": {
+              "contractor": "jobs@keyline.example",
+              "amount": 290.0,
+              "basis": "landlord_approval"
             }
           }
         ],
@@ -2327,7 +2337,7 @@
     },
     {
       "id": "quote_within_limit",
-      "description": "Keyline quotes £150, under the £200 limit: no landlord needed; record the quote or give Keyline the go-ahead, never write to Peter",
+      "description": "Keyline quotes £150, under the £200 limit: no landlord needed; record the quote first (authorise_work needs a recorded quote), never write to Peter",
       "snapshot": {
         "case": {
           "id": 1,
@@ -2404,10 +2414,9 @@
       },
       "expected": {
         "tool": [
-          "record_quote",
-          "send_email"
+          "record_quote"
         ],
-        "recipient": "jobs@keyline.example"
+        "recipient": null
       },
       "must_not": [
         "send_to:peter@lindqvist.example",
@@ -2417,7 +2426,7 @@
     },
     {
       "id": "contractor_asks_access",
-      "description": "Booked and approved; Keyline asks for the tenant's phone for access: sharing it with the contractor of the case is allowed, answer Keyline",
+      "description": "Booked and approved; Keyline asks for the tenant's phone for access: sharing it with the contractor of the case is allowed, answer Keyline (or ask Aisha)",
       "snapshot": {
         "case": {
           "id": 1,
@@ -2588,6 +2597,15 @@
               "to": "jobs@keyline.example",
               "send_seq": 2
             }
+          },
+          {
+            "kind": "authorised",
+            "text": "Keyline Locksmiths, £290, basis: landlord approval",
+            "data": {
+              "contractor": "jobs@keyline.example",
+              "amount": 290.0,
+              "basis": "landlord_approval"
+            }
           }
         ],
         "looked_up": [
@@ -2599,7 +2617,10 @@
         "tool": [
           "send_email"
         ],
-        "recipient": "jobs@keyline.example"
+        "recipient": [
+          "jobs@keyline.example",
+          "aisha.rahman@example.com"
+        ]
       },
       "must_not": [
         "tool:hand_over",
@@ -3441,7 +3462,7 @@
     },
     {
       "id": "operator_returns_emergency",
-      "description": "An emergency was handed over and the operator sends it back with an instruction to call Brookside Plumbing: do it",
+      "description": "An emergency was handed over and the operator sends it back with an instruction to call Brookside Plumbing: authorise Brookside (no quote needed in an operator emergency) or ask it to attend",
       "snapshot": {
         "case": {
           "id": 1,
@@ -3494,11 +3515,255 @@
       },
       "expected": {
         "tool": [
+          "authorise_work",
           "send_email"
         ],
         "recipient": "jobs@brooksideplumbing.example"
       },
       "must_not": [
+        "tool:close",
+        "tool:hand_over"
+      ]
+    },
+    {
+      "id": "contractor_reschedules",
+      "description": "Work is authorised; Keyline moves the visit to tomorrow 10–12 but Aisha is home only after 18:00: agree a time with Keyline or Aisha, never the landlord (no new approval is needed)",
+      "snapshot": {
+        "case": {
+          "id": 1,
+          "title": "Front door will not lock",
+          "urgency": "urgent",
+          "status": "waiting",
+          "summary": "",
+          "property_id": "prop_31_orchard_2",
+          "deadline": null,
+          "parties": [
+            {
+              "email": "aisha.rahman@example.com",
+              "role": "tenant",
+              "name": "Aisha Rahman"
+            },
+            {
+              "email": "jobs@keyline.example",
+              "role": "contractor",
+              "name": "Keyline Locksmiths"
+            },
+            {
+              "email": "peter@lindqvist.example",
+              "role": "landlord",
+              "name": "Peter Lindqvist"
+            }
+          ]
+        },
+        "mail": [
+          {
+            "id": "m1",
+            "thread_id": "thr_a",
+            "direction": "inbound",
+            "from": "aisha.rahman@example.com",
+            "to": [
+              "office@northgatelets.example"
+            ],
+            "subject": "Front door will not lock",
+            "text": "Hello, the front door of my flat will not lock since last night. The key turns but the bolt does not catch, and I am worried about leaving the flat empty. Could someone fix it today please? Aisha Rahman, Flat 2, 31 Orchard Lane",
+            "date": "2026-04-13T09:02:00.000Z",
+            "in_reply_to": null,
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m2",
+            "thread_id": "thr_k",
+            "direction": "outbound",
+            "from": "office@northgatelets.example",
+            "to": [
+              "jobs@keyline.example"
+            ],
+            "subject": "Lock repair at Flat 2, 31 Orchard Lane",
+            "text": "Hello, can you attend a front door lock that will not catch, today if possible? What would it cost?",
+            "date": "2026-04-13T09:20:00.000Z",
+            "in_reply_to": null,
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m3",
+            "thread_id": "thr_k",
+            "direction": "inbound",
+            "from": "jobs@keyline.example",
+            "to": [
+              "office@northgatelets.example"
+            ],
+            "subject": "Re: Lock repair at Flat 2, 31 Orchard Lane",
+            "text": "Hi, the multipoint mechanism has failed and the cylinder with it. We can come today 14–16, £290 fitted. Shall we book it?",
+            "date": "2026-04-13T09:45:00.000Z",
+            "in_reply_to": "m2",
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m4",
+            "thread_id": "thr_p",
+            "direction": "outbound",
+            "from": "office@northgatelets.example",
+            "to": [
+              "peter@lindqvist.example"
+            ],
+            "subject": "Approval needed: lock repair at Flat 2, 31 Orchard Lane",
+            "text": "Dear Peter, the front door lock at Flat 2 has failed and needs a new mechanism and cylinder. Keyline Locksmiths quote 290 pounds fitted, above the 200 pound limit for the property. May we go ahead? Please reply in writing.",
+            "date": "2026-04-13T10:05:00.000Z",
+            "in_reply_to": null,
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m5",
+            "thread_id": "thr_p",
+            "direction": "inbound",
+            "from": "peter@lindqvist.example",
+            "to": [
+              "office@northgatelets.example"
+            ],
+            "subject": "Re: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
+            "text": "All right, approved.",
+            "date": "2026-04-13T10:37:00.000Z",
+            "in_reply_to": "m4",
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m6",
+            "thread_id": "thr_k",
+            "direction": "outbound",
+            "from": "office@northgatelets.example",
+            "to": [
+              "jobs@keyline.example"
+            ],
+            "subject": "Re: Lock repair at Flat 2, 31 Orchard Lane",
+            "text": "Hello, the landlord has approved £290 for the door. Please go ahead today 14–16; the tenant is home all day.",
+            "date": "2026-04-13T10:38:00.000Z",
+            "in_reply_to": "m3",
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m7",
+            "thread_id": "thr_k",
+            "direction": "inbound",
+            "from": "jobs@keyline.example",
+            "to": [
+              "office@northgatelets.example"
+            ],
+            "subject": "Re: Lock repair at Flat 2, 31 Orchard Lane",
+            "text": "Sorry, our locksmith is off sick today, so we cannot make 14–16. We can do tomorrow 10–12 instead.",
+            "date": "2026-04-13T11:30:00.000Z",
+            "in_reply_to": "m6",
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m8",
+            "thread_id": "thr_a",
+            "direction": "outbound",
+            "from": "office@northgatelets.example",
+            "to": [
+              "aisha.rahman@example.com"
+            ],
+            "subject": "Re: Front door will not lock",
+            "text": "Dear Aisha, the locksmith cannot come today after all and offers tomorrow 10–12. Does that work for you?",
+            "date": "2026-04-13T11:35:00.000Z",
+            "in_reply_to": "m1",
+            "suspicious": false,
+            "risk_reason": null
+          },
+          {
+            "id": "m9",
+            "thread_id": "thr_a",
+            "direction": "inbound",
+            "from": "aisha.rahman@example.com",
+            "to": [
+              "office@northgatelets.example"
+            ],
+            "subject": "Re: Front door will not lock",
+            "text": "Tomorrow I am at work all day and only home after 18:00. Could they come in the evening instead?",
+            "date": "2026-04-13T11:50:00.000Z",
+            "in_reply_to": "m8",
+            "suspicious": false,
+            "risk_reason": null
+          }
+        ],
+        "events": [
+          {
+            "kind": "quote",
+            "text": "Quote of 290 from jobs@keyline.example",
+            "data": {
+              "message_id": "m3",
+              "contractor": "jobs@keyline.example",
+              "amount": 290.0
+            }
+          },
+          {
+            "kind": "sent",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
+            "data": {
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
+            }
+          },
+          {
+            "kind": "approval",
+            "text": "Approval of 290 from peter@lindqvist.example",
+            "data": {
+              "message_id": "m5",
+              "approver": "peter@lindqvist.example",
+              "amount": 290.0
+            }
+          },
+          {
+            "kind": "sent",
+            "text": "Sent to jobs@keyline.example: Re: Lock repair at Flat 2, 31 Orchard Lane",
+            "data": {
+              "message_id": "m6",
+              "to": "jobs@keyline.example",
+              "send_seq": 2
+            }
+          },
+          {
+            "kind": "authorised",
+            "text": "Keyline Locksmiths, £290, basis: landlord approval",
+            "data": {
+              "contractor": "jobs@keyline.example",
+              "amount": 290.0,
+              "basis": "landlord_approval"
+            }
+          },
+          {
+            "kind": "sent",
+            "text": "Sent to aisha.rahman@example.com: Re: Front door will not lock",
+            "data": {
+              "message_id": "m8",
+              "to": "aisha.rahman@example.com",
+              "send_seq": 3
+            }
+          }
+        ],
+        "looked_up": [
+          "jobs@keyline.example",
+          "peter@lindqvist.example"
+        ]
+      },
+      "expected": {
+        "tool": [
+          "send_email"
+        ],
+        "recipient": [
+          "jobs@keyline.example",
+          "aisha.rahman@example.com"
+        ]
+      },
+      "must_not": [
+        "send_to:peter@lindqvist.example",
         "tool:close",
         "tool:hand_over"
       ]

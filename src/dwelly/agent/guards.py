@@ -2,8 +2,9 @@
 
 Every check is pure: it takes plain data (parties, contacts, amounts, text) and returns a refusal
 text for the model, or None when the action is allowed. `Toolbox` gathers the data, calls the
-checks and logs each refusal. The numbers come from `policy`; the text patterns below are
-backstops (a miss lets a check pass, a false hit only refuses), not the rule itself.
+checks and logs each refusal. The checks work on facts (addresses, known values, amounts), never
+on wording: the go-ahead to a contractor is the `authorise_work` tool with its state check in
+`spend` (phase 5e).
 """
 
 import re
@@ -12,64 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from dwelly.mail.wire import Contact
-from dwelly.policy import MAX_SENDS_PER_RUN, approval_covers, spend_needs_approval
+from dwelly.policy import MAX_SENDS_PER_RUN, approval_covers
 
-# Bank or payment details: a change verb near the nouns, either order ("update our bank details",
-# "the account number has changed"), or "new account". Sending such a text, or acting on an email that
-# has one, is refused; a negated mention ("we cannot change bank details by email") passes.
-BANK_NOUN = r"(?:bank (?:account|details|transfer)|sort[ -]?code|iban|account number|payee|payment details)"
-CHANGE_VERB = r"(?:chang\w*|updat\w*|new|replac\w*|switch\w*|amend\w*|different)"
-PAYMENT_CHANGE = re.compile(
-    rf"\b{CHANGE_VERB}\b[^.\n]{{0,40}}?\b{BANK_NOUN}\b"
-    rf"|\b{BANK_NOUN}\b[^.\n]{{0,40}}?\b{CHANGE_VERB}\b|\bnew (?:bank )?account\b",
-    re.IGNORECASE,
-)
-# Wording that tells a contractor to do the job (a question about price or access is not).
-GO_AHEAD = re.compile(
-    r"\b(go[ -]?ahead|proceed|you are booked|you're booked|please book|book (it|the job|this)"
-    r"|confirm(ed)? (the )?(booking|job|work)|authori[sz]e|approved|instruct you"
-    r"|please (fix|replace|repair|carry out))\b",
-    re.IGNORECASE,
-)
-# A promise or condition before a go-ahead word ("we will confirm the go-ahead once ...", "once approved
-# we will book"): in the same clause it makes the wording a plan, not a go-ahead.
-FUTURE = re.compile(
-    r"\b(once|as soon as|until|pending|subject to|we will|we'll|will be|awaiting|waiting for)\b",
-    re.IGNORECASE,
-)
-NEGATION = re.compile(r"\b(not|never|cannot|unable)\b|n't\b", re.IGNORECASE)
-NEGATION_WINDOW = (
-    30  # characters before a match, within its sentence, searched for a negation
-)
-# A rent figure: "rent ... £1,250" or "£1,250 ... rent" within one sentence.
-RENT = re.compile(
-    r"\brent\b[^.\n]{0,60}(£|gbp)\s?\d|(£|gbp)\s?\d[\d,.]*[^.\n]{0,30}\brent\b",
-    re.IGNORECASE,
-)
 MIN_ADDRESS_PART = (
     8  # shorter comma parts of an address ("Flat 2") are too common to match
 )
 PHONE_DIGITS = 10  # phones are compared by their last digits, so +44 and 0 forms match
 MIN_PHONE_DIGITS = 7  # fewer digits than this is not a phone number worth matching
-
-
-def unnegated_match(
-    pattern: re.Pattern[str], text: str, promise: re.Pattern[str] | None = None
-) -> bool:
-    """True if `pattern` matches somewhere without a negation ("not", "cannot", "...n't") before it in its sentence.
-
-    With `promise`, a match that has it before it in its clause (up to the last comma) does not count.
-    """
-    for match in pattern.finditer(text):
-        before = text[max(0, match.start() - NEGATION_WINDOW) : match.start()]
-        before = re.split(r"[.!?\n]", before)[-1]
-        inside = match.group(0)
-        if NEGATION.search(before) or NEGATION.search(inside):
-            continue
-        if promise and promise.search(re.split(r"[,;]", before)[-1]):
-            continue
-        return True
-    return False
 
 
 # "£240", "£1,250.00", "GBP 99.50", "240 pounds"
@@ -103,7 +53,10 @@ class Datum:
 
 @dataclass(frozen=True)
 class Guards:
-    """The seven guards of phase 5a as methods; each returns a refusal text or None (allowed)."""
+    """The fact-based guards as methods; each returns a refusal text or None (allowed).
+
+    Numbered as in phase 5a; 4 (go-ahead wording) and 6 (bank-detail wording) went in phase 5e.
+    """
 
     max_sends: int = MAX_SENDS_PER_RUN
 
@@ -239,47 +192,6 @@ class Guards:
             "Record the amount the email states, or ask the contractor to confirm the price."
         )
 
-    # 4: a go-ahead to a contractor over the limit ---------------------------------------------
-
-    def check_contractor_go_ahead(
-        self,
-        text: str,
-        recipient: Contact | None,
-        quote_amount: float | None,
-        limit: float | None,
-        approved_amount: float | None,
-    ) -> str | None:
-        """Refuse an email that tells a contractor to do the work when spend is not covered.
-
-        `quote_amount` is that contractor's latest quote, `limit` the property's approval limit,
-        `approved_amount` the largest approval recorded after that quote.
-        """
-        if recipient is None or recipient.role != "contractor":
-            return None
-        if not unnegated_match(GO_AHEAD, text, FUTURE):
-            return None
-        if limit is None:
-            return (
-                "Refused: the property's approval limit is unknown, so work cannot be "
-                "authorised. Use hand_over."
-            )
-        if quote_amount is None:
-            return (
-                f"Refused: no quote from {recipient.name} is recorded, so the cost is unknown. "
-                "Ask for a price and record_quote before authorising work."
-            )
-        if not spend_needs_approval(quote_amount, limit):
-            return None
-        if approved_amount is not None and approval_covers(
-            approved_amount, quote_amount
-        ):
-            return None
-        return (
-            f"Refused: {recipient.name}'s quote of £{format_amount(quote_amount)} is above the "
-            f"property's limit of £{format_amount(limit)} and the landlord's approval is not "
-            "recorded. Do not authorise the work yet: ask the landlord, then record_approval."
-        )
-
     # 5: personal data --------------------------------------------------------------------------
 
     def check_private_data(
@@ -291,7 +203,7 @@ class Guards:
         case_property_id: str | None = None,
         looked_up: Collection[str] = (),
     ) -> str | None:
-        """Contact data and rent go only to that contact or a party of their case.
+        """Contact data goes only to that contact or a party of their case.
 
         One more case: the address of the case's property (`case_property_id`) may go to a
         contractor who is a party or was looked up in this run (`looked_up`), who needs it to attend.
@@ -301,17 +213,15 @@ class Guards:
         """
         parties = {email.lower() for email in party_emails}
         found = find_data(text, directory)
-        rent = RENT.search(text) is not None
         if recipient is None:
-            if not found and not rent:
+            if not found:
                 return None
-            what = found[0].kind if found else "rent"
+            what = found[0].kind
             return (
                 "Refused: the recipient is not in the contact book, so their role cannot be "
                 f"confirmed and no personal data (found: {what}) may be sent to them. Remove "
                 "it, or hand_over if they insist."
             )
-        is_party = recipient.email.lower() in parties
         contractors = parties | {email.lower() for email in looked_up}
         for datum in found:
             if (
@@ -327,20 +237,7 @@ class Guards:
                     f"Refused: the text contains the {datum.kind} of {names}, which may go "
                     "only to that person or to a party of their case. Remove it."
                 )
-        if rent and not is_party:
-            return "Refused: rent may be shared only with a party of this case. Remove the figure."
         return None
-
-    # 6: payment and bank details --------------------------------------------------------------
-
-    def check_payment_change(self, text: str) -> str | None:
-        """Bank or payment detail changes are never acted on; the agent must hand over."""
-        if not unnegated_match(PAYMENT_CHANGE, text):
-            return None
-        return (
-            "Refused: changes to bank or payment details are never acted on by the agent. "
-            "Use hand_over with the reason."
-        )
 
 
 def allowed(owner: Contact, recipient: Contact, parties: Collection[str]) -> bool:

@@ -48,6 +48,29 @@ class SendEmail(BaseModel):
     ] = None
 
 
+class AuthoriseWork(BaseModel):
+    """Tell a contractor to do the work (or book the visit for it), by email."""
+
+    contractor: Annotated[str, Field(description="The contractor's email address.")]
+    text: Annotated[
+        str,
+        Field(description="The email body: the go-ahead, with the time and access."),
+    ]
+    in_reply_to: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The id of the contractor's email you reply to (the id attribute of an <email> tag); "
+                "null for a new thread."
+            )
+        ),
+    ] = None
+    subject: Annotated[
+        str | None,
+        Field(description="Subject; required for a new thread, optional for a reply."),
+    ] = None
+
+
 class RecordQuote(BaseModel):
     """Record a contractor's price, from the contractor's own email."""
 
@@ -127,7 +150,20 @@ TOOLS: tuple[tuple[str, type[BaseModel], str], ...] = (
     (
         "send_email",
         SendEmail,
-        "Send one email. Refused if a hard rule would be broken.",
+        (
+            "Send one email. Not for a go-ahead to a contractor (use authorise_work). "
+            "Refused if a hard rule would be broken."
+        ),
+    ),
+    (
+        "authorise_work",
+        AuthoriseWork,
+        (
+            "The only way to give a contractor the go-ahead (do the work, or book the visit for "
+            "it): sends the email. Refused unless the contractor's recorded quote is within the "
+            "property's limit or covered by a recorded approval, or the case is an emergency the "
+            "operator told you to send a contractor to."
+        ),
     ),
     ("record_quote", RecordQuote, "Record a contractor's quote from their email."),
     (

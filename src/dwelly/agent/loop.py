@@ -35,6 +35,7 @@ from typing import Any
 from openai import ContentFilterFinishReasonError, LengthFinishReasonError
 from openai.types.chat import ParsedChatCompletionMessage, ParsedFunctionToolCall
 
+from dwelly.agent.judge import ContractorJudge
 from dwelly.agent.outbox import Outbox
 from dwelly.agent.prompt import CasePrompt, KnownFacts
 from dwelly.agent.staff import StaffDecisions, pending_code_decisions
@@ -53,7 +54,7 @@ MAX_CALLS = 8  # model calls in one run
 # Replies the model gave that the SDK could not use (cut off, filtered): handled like a bad call.
 UNUSABLE_REPLY = (ModelError, LengthFinishReasonError, ContentFilterFinishReasonError)
 # Tools with an outside effect (D11); `gate` checks the send budget for them.
-SEND_TOOLS = frozenset({"send_email"})
+SEND_TOOLS = frozenset({"send_email", "authorise_work"})
 # Tools that pass `gate` before they run: a send, and the terminal tools (they change the status).
 GATED_TOOLS = SEND_TOOLS | {"wait_for", "hand_over", "close"}
 
@@ -153,7 +154,10 @@ def still_runnable(case: CaseView) -> bool:
 
 
 class CaseAgent:
-    """Runs one case: `run(case_id, run_id)`. Built once; every run gets its own `Toolbox` and `RunState`."""
+    """Runs one case: `run(case_id, run_id)`. Built once; every run gets its own `Toolbox` and `RunState`.
+
+    `judge` checks emails to contractors who are not authorised yet (None: no judge, as in most tests).
+    """
 
     def __init__(
         self,
@@ -161,10 +165,12 @@ class CaseAgent:
         api: MailboxApi,
         model: ModelClient,
         timing: AgentTiming | None = None,
+        judge: ContractorJudge | None = None,
     ) -> None:
         self.store = store
         self.api = api
         self.model = model
+        self.judge = judge
         self.timing = timing or AgentTiming()
         self.staff = StaffDecisions(store, Outbox(store, api))
 
@@ -207,7 +213,9 @@ class CaseAgent:
 
     async def start_state(self, snapshot: RunSnapshot, run_id: str) -> RunState:
         """The run's state with the first prompt: the case, its known facts, mail and events."""
-        toolbox = Toolbox(snapshot.case.id, run_id, self.store, self.api)
+        toolbox = Toolbox(
+            snapshot.case.id, run_id, self.store, self.api, judge=self.judge
+        )
         try:
             facts = KnownFacts.from_contacts(
                 snapshot.case, await toolbox.all_contacts()

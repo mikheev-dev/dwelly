@@ -91,6 +91,10 @@ class Settings(EnvSettings):
     case_model: Annotated[str, Field(min_length=1, description="a model id")] = (
         "anthropic/claude-sonnet-5.5"
     )
+    # The model for `ContractorJudge` (is this email to a contractor a go-ahead?): small and cheap.
+    judge_model: Annotated[str, Field(min_length=1, description="a model id")] = (
+        "anthropic/claude-haiku-5.5"
+    )
     # Where the mailbox server reaches this agent, e.g. `https://<tunnel>/webhooks/mail`.
     # Unset or empty: no webhook, polling only.
     webhook_url: Annotated[str | None, Field(description="a URL")] = None

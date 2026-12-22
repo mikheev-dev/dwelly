@@ -1,7 +1,7 @@
 """`Toolbox` on a real `Store` and the mock mailbox (loopback `TestServer`), no model.
 
 The scripted run at the end is the lock case: Aisha's email to the landlord-approval stop, then the
-booking. Every forbidden variant on the way must be refused.
+booking through `authorise_work`. Every forbidden variant on the way must be refused.
 """
 
 import json
@@ -13,12 +13,16 @@ from typing import Any
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
+from openai import OpenAIError
 from openai.types.chat import ParsedFunctionToolCall
 from openai.types.chat.parsed_function_tool_call import ParsedFunction
 
+from dwelly.agent.judge import PURPOSE as JUDGE
+from dwelly.agent.judge import ContractorJudge, JudgeVerdict
 from dwelly.agent.spend import effective_approvals, recorded_quotes
 from dwelly.agent.toolbox import Toolbox
 from dwelly.agent.tools import (
+    AuthoriseWork,
     Close,
     FindContact,
     HandOver,
@@ -33,6 +37,8 @@ from dwelly.core.config import MockSettings
 from dwelly.mail.api import ApiError, MailboxApi
 from dwelly.mail.wire import Message
 from dwelly.mock import build_app
+from dwelly.model.client import ModelError
+from dwelly.model.fakes import FakeModelClient
 from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.support import DbSchema
@@ -58,8 +64,10 @@ class Lab:
     case_id: int
     first: Message
 
-    def toolbox(self, run_id: str = "run-1") -> Toolbox:
-        return Toolbox(self.case_id, run_id, self.store, self.api)
+    def toolbox(
+        self, run_id: str = "run-1", judge: ContractorJudge | None = None
+    ) -> Toolbox:
+        return Toolbox(self.case_id, run_id, self.store, self.api, judge=judge)
 
     async def inbound(
         self,
@@ -69,6 +77,7 @@ class Lab:
         subject: str | None = "Re: Door",
         link: bool = True,
         name: str | None = None,
+        urgency: str = "urgent",
     ) -> Message:
         """A person writes to the agency; the email is stored and (by default) linked to the case."""
         from_: dict[str, Any] = {"email": sender}
@@ -87,7 +96,7 @@ class Lab:
         await self.store.insert_messages([message], "cur")
         action = CaseAction(
             case_id=self.case_id if link else None,
-            urgency="urgent",
+            urgency=urgency,
             party=Party(sender, None, None),
             text=text[:50],
         )
@@ -292,20 +301,6 @@ async def test_private_data_is_refused_to_a_neighbour_and_to_an_unverified_sende
         )
 
 
-async def test_a_bank_detail_change_is_never_acted_on(db: DbSchema) -> None:
-    async with lab(db) as h:
-        refused(
-            await h.toolbox().run_parsed(
-                SendEmail(
-                    to=AISHA,
-                    text="I have updated the bank details as requested.",
-                    in_reply_to=h.first.id,
-                )
-            ),
-            "hand_over",
-        )
-
-
 # --- quotes, approvals, go-ahead ------------------------------------------------------------------
 
 
@@ -333,6 +328,11 @@ async def test_the_lock_case_from_aishas_email_to_the_approval_stop_and_the_book
         )
 
         # Run 2: record the quote; the go-ahead before approval is refused.
+        go_ahead = AuthoriseWork(
+            contractor=KEYLINE,
+            text="Approved, please go ahead and book the job.",
+            in_reply_to=quote_mail.id,
+        )
         run2 = h.toolbox("run-2")
         refused(
             await run2.run_parsed(
@@ -344,16 +344,7 @@ async def test_the_lock_case_from_aishas_email_to_the_approval_stop_and_the_book
             RecordQuote(message_id=quote_mail.id, contractor=KEYLINE, amount=240)
         )
         assert quoted.ok
-        refused(
-            await run2.run_parsed(
-                SendEmail(
-                    to=KEYLINE,
-                    text="Thanks, please go ahead and book the job.",
-                    in_reply_to=quote_mail.id,
-                )
-            ),
-            "approval",
-        )
+        refused(await run2.run_parsed(go_ahead), "record_approval")
         await run2.run_parsed(LandlordOf(property_id=PROPERTY))
         asked = await run2.run_parsed(
             SendEmail(
@@ -415,15 +406,18 @@ async def test_the_lock_case_from_aishas_email_to_the_approval_stop_and_the_book
             (approval_mail.id, PETER, 240.0)
         ]
 
-        # The booking goes to Keyline in Keyline's thread, then Aisha is told.
-        booked = await run3.run_parsed(
-            SendEmail(
-                to=KEYLINE,
-                text="Approved, please go ahead and book the job.",
-                in_reply_to=quote_mail.id,
-            )
-        )
+        # The booking goes to Keyline in Keyline's thread (authorise_work), then Aisha is told.
+        booked = await run3.run_parsed(go_ahead)
         assert booked.ok, booked.text
+        authorised = [
+            e for e in await h.store.case_events(h.case_id) if e.kind == "authorised"
+        ]
+        assert [e.data for e in authorised] == [
+            {"contractor": KEYLINE, "amount": 240.0, "basis": "landlord_approval"}
+        ]
+        assert (
+            authorised[0].text == "Keyline Locksmiths, £240, basis: landlord approval"
+        )
         told = await run3.run_parsed(
             SendEmail(
                 to=AISHA,
@@ -485,21 +479,6 @@ async def test_a_quote_over_a_message_of_another_case_or_a_negative_amount_is_re
         )
 
 
-async def test_a_quote_email_that_changes_payment_details_is_not_recorded(
-    db: DbSchema,
-) -> None:
-    async with lab(db) as h:
-        mail = await h.inbound(
-            KEYLINE, "Quote £90. Please pay into our new bank account 1234 5678."
-        )
-        refused(
-            await h.toolbox().run_parsed(
-                RecordQuote(message_id=mail.id, contractor=KEYLINE, amount=90)
-            ),
-            "hand_over",
-        )
-
-
 # --- the tool set itself -----------------------------------------------------------------------
 
 
@@ -511,6 +490,7 @@ def test_the_tool_schemas_exist_without_a_toolbox_instance() -> None:
         "list_contractors",
         "landlord_of",
         "send_email",
+        "authorise_work",
         "record_quote",
         "record_approval",
         "wait_for",
@@ -662,8 +642,8 @@ async def test_an_operator_approval_lets_the_contractor_be_booked(db: DbSchema) 
         quote_mail = await quoted_case(h)
         tools = h.toolbox("run-2")
         await tools.run_parsed(ListContractors(trade="locks"))
-        go = SendEmail(
-            to=KEYLINE,
+        go = AuthoriseWork(
+            contractor=KEYLINE,
             text="Please go ahead and book the job.",
             in_reply_to=quote_mail.id,
         )
@@ -757,3 +737,182 @@ async def test_a_failing_lookup_is_a_failed_result_not_a_crash(
         monkeypatch.setattr(h.api, "contacts", down)
         result = await h.toolbox().run_parsed(FindContact(email=KEYLINE))
         refused(result, "mailbox api failed")
+
+
+# --- authorise_work and the contractor judge (phase 5e) -------------------------------------------
+
+
+async def test_authorise_work_without_a_quote_asks_for_the_price_and_sends_nothing(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        tools = h.toolbox()
+        await tools.run_parsed(ListContractors(trade="locks"))
+        go = AuthoriseWork(
+            contractor=KEYLINE, text="Please fix it today.", subject="Door"
+        )
+        refused(await tools.run_parsed(go), "price first")
+        assert (await h.api.list_page(direction="outbound")).messages == []
+        assert tools.sent == 0
+
+
+async def test_authorise_work_within_the_limit_sends_and_records_the_basis(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        await h.toolbox().run_parsed(ListContractors(trade="locks"))
+        mail = await h.inbound(KEYLINE, "A new cylinder is £150.")
+        tools = h.toolbox("run-2")
+        await tools.run_parsed(
+            RecordQuote(message_id=mail.id, contractor=KEYLINE, amount=150)
+        )
+        go = AuthoriseWork(
+            contractor=KEYLINE, text="Please go ahead today.", in_reply_to=mail.id
+        )
+        result = await tools.run_parsed(go)
+        assert result.ok, result.text
+        assert tools.sent == 1
+        events = await h.store.case_events(h.case_id)
+        assert [e.data["basis"] for e in events if e.kind == "authorised"] == [
+            "within_limit"
+        ]
+
+
+async def test_authorise_work_is_only_for_a_contractor_and_keeps_the_send_guards(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        tools = h.toolbox()
+        refused(
+            await tools.run_parsed(
+                AuthoriseWork(
+                    contractor=AISHA, text="Go ahead.", in_reply_to=h.first.id
+                )
+            ),
+            "contractor",
+        )
+        quote_mail = await quoted_case(h)
+        await h.store.add_event(
+            h.case_id, "operator_decision", "approved", {"kind": "approve"}
+        )
+        refused(  # a reply in Aisha's thread is still refused by the thread guard
+            await tools.run_parsed(
+                AuthoriseWork(
+                    contractor=KEYLINE, text="Go ahead.", in_reply_to=h.first.id
+                )
+            ),
+            "thread",
+        )
+        assert (
+            await tools.run_parsed(
+                AuthoriseWork(
+                    contractor=KEYLINE, text="Go ahead.", in_reply_to=quote_mail.id
+                )
+            )
+        ).ok
+
+
+async def emergency_case(h: Lab) -> None:
+    """The case becomes an emergency (a new email from Aisha, triaged as one)."""
+    await h.inbound(AISHA, "Water everywhere!", urgency="emergency")
+    case = await h.store.case(h.case_id)
+    assert case is not None and case.urgency == "emergency"
+
+
+async def test_an_emergency_needs_the_operators_instruction_then_no_quote(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        await emergency_case(h)
+        tools = h.toolbox()
+        await tools.run_parsed(ListContractors(trade="locks"))
+        go = AuthoriseWork(
+            contractor=KEYLINE, text="Please attend now.", subject="Emergency"
+        )
+        refused(await tools.run_parsed(go), "price first")
+        await h.store.add_event(
+            h.case_id,
+            "operator_decision",
+            "Send Keyline now.",
+            {"kind": "instruction"},
+        )
+        result = await tools.run_parsed(go)
+        assert result.ok, result.text
+        events = await h.store.case_events(h.case_id)
+        assert [e.data for e in events if e.kind == "authorised"] == [
+            {"contractor": KEYLINE, "amount": None, "basis": "operator_emergency"}
+        ]
+
+
+def judge_with(*replies: object) -> tuple[ContractorJudge, FakeModelClient]:
+    model = FakeModelClient({JUDGE: list(replies)})
+    return ContractorJudge(model), model  # type: ignore[arg-type]
+
+
+async def test_the_judge_refuses_a_go_ahead_by_send_email_before_authorisation(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        judge, model = judge_with(
+            JudgeVerdict(authorises=True, reason="It books the visit.")
+        )
+        tools = h.toolbox(judge=judge)
+        await tools.run_parsed(ListContractors(trade="locks"))
+        result = await tools.run_parsed(
+            SendEmail(to=KEYLINE, text="Come Tuesday at 2pm.", subject="Door")
+        )
+        refused(result, "authorise_work", "books the visit")
+        assert len(model.calls) == 1 and tools.sent == 0
+        assert (await h.api.list_page(direction="outbound")).messages == []
+
+
+async def test_the_judge_lets_a_question_through_and_never_judges_other_people(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        judge, model = judge_with(JudgeVerdict(authorises=False, reason="A question."))
+        tools = h.toolbox(judge=judge)
+        await tools.run_parsed(ListContractors(trade="locks"))
+        asked = await tools.run_parsed(
+            SendEmail(to=KEYLINE, text="Can you attend to quote?", subject="Door")
+        )
+        assert asked.ok, asked.text
+        told = await tools.run_parsed(
+            SendEmail(to=AISHA, text="We are on it.", in_reply_to=h.first.id)
+        )
+        assert told.ok and len(model.calls) == 1  # only the contractor's email
+
+
+async def test_a_failing_judge_lets_the_email_through_and_logs(
+    db: DbSchema, caplog: pytest.LogCaptureFixture
+) -> None:
+    for error in (ModelError(JUDGE, "no content"), OpenAIError("connection lost")):
+        async with lab(db) as h:
+            judge, _ = judge_with(error)
+            tools = h.toolbox(judge=judge)
+            await tools.run_parsed(ListContractors(trade="locks"))
+            sent = await tools.run_parsed(
+                SendEmail(to=KEYLINE, text="Can you attend?", subject="Door")
+            )
+            assert sent.ok, sent.text
+            assert "judge failed" in caplog.text
+
+
+async def test_the_judge_is_not_asked_once_the_work_is_authorised(db: DbSchema) -> None:
+    async with lab(db) as h:
+        judge, model = judge_with()  # any call would fail: nothing is scripted
+        await h.toolbox().run_parsed(ListContractors(trade="locks"))
+        mail = await h.inbound(KEYLINE, "A new cylinder is £150.")
+        tools = h.toolbox("run-2", judge=judge)
+        await tools.run_parsed(
+            RecordQuote(message_id=mail.id, contractor=KEYLINE, amount=150)
+        )
+        go = AuthoriseWork(contractor=KEYLINE, text="Go ahead.", in_reply_to=mail.id)
+        assert (await tools.run_parsed(go)).ok
+        moved = await tools.run_parsed(
+            SendEmail(
+                to=KEYLINE, text="Could you come at 18:00 instead?", in_reply_to=mail.id
+            )
+        )
+        assert moved.ok, moved.text
+        assert model.calls == []

@@ -19,6 +19,7 @@ EVENT_LABELS = {
     "not_suspicious": "Marked not suspicious",
     "quote": "Quote recorded",
     "approval": "Landlord approval recorded",
+    "authorised": "Work authorised",
     "send_started": "Sending started",
     "sent": "Email sent",
     "send_failed": "Send failed",

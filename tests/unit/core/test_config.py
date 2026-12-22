@@ -233,3 +233,18 @@ def test_case_model_defaults_to_sonnet_and_is_read_from_case_model(
         CASE_MODEL="anthropic/claude-haiku-5.5",
     )
     assert Settings.load().case_model == "anthropic/claude-haiku-5.5"
+
+
+def test_judge_model_defaults_to_haiku_and_is_read_from_judge_model(
+    env: pytest.MonkeyPatch,
+) -> None:
+    set_env(env, BASE_URL="http://x", API_KEY="k", DATABASE_URL=DB_URL)
+    assert Settings.load().judge_model == "anthropic/claude-haiku-5.5"
+    set_env(
+        env,
+        BASE_URL="http://x",
+        API_KEY="k",
+        DATABASE_URL=DB_URL,
+        JUDGE_MODEL="anthropic/claude-sonnet-5.5",
+    )
+    assert Settings.load().judge_model == "anthropic/claude-sonnet-5.5"

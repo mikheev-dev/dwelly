@@ -259,3 +259,21 @@ async def test_model_call_round_trips_jsonb(db: DbSchema) -> None:
         assert first.error is None
         assert second.case_id is None
         assert second.error == "ModelError: boom"
+
+
+async def test_an_authorisation_is_an_event_stamped_with_the_sim_time(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        await store.insert_messages([make_message(1, date=T0)], "cur_1")
+        case_id = await store.add_case("Door")
+        seq = await store.record_authorisation(
+            case_id, "jobs@keyline.example", 240.0, "within_limit", "Keyline, £240"
+        )
+        (event,) = [e for e in await store.case_events(case_id) if e.seq == seq]
+        assert (event.kind, event.text) == ("authorised", "Keyline, £240")
+        assert event.data["basis"] == "within_limit"
+        stamp = await store.pool.fetchval(
+            "SELECT sim_time FROM events WHERE seq = $1", seq
+        )
+        assert stamp == T0

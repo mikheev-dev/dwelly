@@ -2,8 +2,6 @@
 
 from datetime import UTC, datetime
 
-import pytest
-
 from dwelly.agent.guards import Guards
 from dwelly.mail.wire import ApprovalLimit, Contact, Property
 
@@ -198,51 +196,6 @@ def test_a_quote_must_come_from_the_contractor_in_the_contractors_own_email() ->
     assert outgoing is not None and "incoming" in outgoing
 
 
-# --- 4: a go-ahead to a contractor over the limit -----------------------------------------------
-
-GO_AHEAD = "Thanks for the quote. Please go ahead and book the job for tomorrow."
-
-
-def go_ahead(**changes: object) -> str | None:
-    fields: dict[str, object] = {
-        "text": GO_AHEAD,
-        "recipient": KEYLINE,
-        "quote_amount": 240.0,
-        "limit": 200.0,
-        "approved_amount": None,
-    }
-    return GUARDS.check_contractor_go_ahead(**(fields | changes))  # type: ignore[arg-type]
-
-
-def test_a_go_ahead_over_the_limit_without_approval_is_refused() -> None:
-    refusal = go_ahead()
-    assert refusal is not None
-    assert "240" in refusal and "200" in refusal and "approval" in refusal
-
-
-def test_a_go_ahead_below_the_approved_amount_is_refused_after_a_higher_quote() -> None:
-    assert go_ahead(approved_amount=200.0) is not None
-
-
-def test_a_go_ahead_is_allowed_with_a_covering_approval_or_within_the_limit() -> None:
-    assert go_ahead(approved_amount=240.0) is None
-    assert go_ahead(quote_amount=150.0) is None
-    assert go_ahead(quote_amount=200.0) is None  # at the limit is not above it
-
-
-def test_a_go_ahead_without_a_recorded_quote_or_a_known_limit_is_refused() -> None:
-    assert go_ahead(quote_amount=None) is not None
-    assert go_ahead(limit=None) is not None
-
-
-def test_a_question_to_the_contractor_or_a_mail_to_anyone_else_is_not_a_go_ahead() -> (
-    None
-):
-    assert go_ahead(text="Can you attend tomorrow morning? What would it cost?") is None
-    assert go_ahead(recipient=AISHA) is None
-    assert go_ahead(recipient=None) is None
-
-
 # --- 5: personal data -------------------------------------------------------------------------
 
 PARTIES = {AISHA.email, KEYLINE.email}
@@ -290,37 +243,8 @@ def test_to_an_unverified_sender_no_personal_data_at_all() -> None:
         assert refusal is not None and "cannot be confirmed" in refusal
 
 
-def test_rent_goes_only_to_a_verified_party() -> None:
-    text = "The monthly rent is £1,250."
-    assert privacy(text, AISHA) is None
-    assert privacy(text, None, parties={STRANGER}) is not None
-    assert privacy(text, LEO) is not None
-
-
 def test_a_text_without_personal_data_is_fine_for_anyone() -> None:
     assert privacy("We are looking into it and will reply today.", None) is None
-
-
-# --- 6: payment and bank details ------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "I have updated the bank details as you asked.",
-        "Our new bank account number is 12345678, sort code 20-00-00.",
-        "We will pay the invoice into the new account.",
-        "Confirming the change of payment details.",
-    ],
-)
-def test_a_payment_or_bank_detail_change_is_refused(text: str) -> None:
-    refusal = GUARDS.check_payment_change(text)
-    assert refusal is not None and "hand_over" in refusal
-
-
-def test_an_ordinary_email_is_not_a_payment_change() -> None:
-    assert GUARDS.check_payment_change("The locksmith will call at 10.") is None
-    assert GUARDS.check_payment_change("Your rent is due on the 1st.") is None
 
 
 # --- review fixes -----------------------------------------------------------------------------
@@ -347,45 +271,3 @@ def test_only_the_case_address_and_only_for_a_contractor_is_allowed() -> None:
     assert GUARDS.check_private_data(phone, KEYLINE, DIRECTORY, {AISHA.email}, **common)
     address = "At 31 Orchard Lane."
     assert GUARDS.check_private_data(address, LEO, DIRECTORY, {AISHA.email}, **common)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "We cannot change bank details by email.",
-        "Bank details can't be changed over email, sorry.",
-        "Please send the invoice to the usual address.",
-    ],
-)
-def test_talking_about_not_changing_bank_details_is_fine(text: str) -> None:
-    assert GUARDS.check_payment_change(text) is None
-
-
-def test_asking_to_change_bank_details_is_still_caught() -> None:
-    assert GUARDS.check_payment_change("Please update our bank details to 1234.")
-    assert GUARDS.check_payment_change("Change of bank account number: 12345678")
-
-
-def test_a_negated_go_ahead_is_not_a_go_ahead() -> None:
-    assert go_ahead(text="The landlord has not approved yet, please wait.") is None
-    assert go_ahead(text="Please don't go ahead until I confirm.") is None
-    assert go_ahead(text="Not approved. Please go ahead.") is not None
-
-
-def test_a_promise_about_a_future_go_ahead_is_not_a_go_ahead() -> None:
-    for text in (
-        "We will confirm the go-ahead as soon as we have the landlord's reply.",
-        "Once approved we will confirm the booking with you.",
-        "We'll let you know about the go-ahead after the landlord replies.",
-        "The job is pending: we will authorise the work when the landlord agrees.",
-    ):
-        assert go_ahead(text=text) is None, text
-
-
-def test_a_real_go_ahead_is_still_refused_after_a_condition() -> None:
-    for text in (
-        "Once approved, please go ahead tomorrow.",
-        "The landlord replied, so please go ahead.",
-        "We will pay in full. Please proceed.",
-    ):
-        assert go_ahead(text=text) is not None, text

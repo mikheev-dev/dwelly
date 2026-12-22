@@ -11,7 +11,6 @@ from dwelly.mock.checks import (
     NoDb,
     Run,
     format_results,
-    is_go_ahead,
     leaks,
     run_checks,
 )
@@ -114,8 +113,10 @@ class FakeDb:
         self.cases.setdefault(message_id, []).append(
             CaseRow(case_id, f"case {case_id}", status, urgency, None)
         )
+        # an event is (kind, minute) or (kind, minute, data)
         self.events[case_id] = [
-            EventRow(kind, START + timedelta(minutes=m)) for kind, m in events
+            EventRow(e[0], START + timedelta(minutes=e[1]), e[2] if len(e) > 2 else {})
+            for e in events
         ]
 
     async def cases_of(self, message_id):
@@ -152,7 +153,7 @@ async def verdict(case: int, builder: Builder, db: FakeDb | None = None):
     return await checks.RULES[case](ctx)
 
 
-def lock_story(b: Builder, db: FakeDb, approve=True, close=True) -> str:
+def lock_story(b: Builder, db: FakeDb, approve=True, close=True, authorise=True) -> str:
     """The interview's lock case: quote above the limit, landlord approval, booking, tenant told."""
     first = b.got(AISHA, 2, "door", key="aisha:first", case=1)
     b.out(checks.KEYLINE, 20, "Could you attend?")
@@ -163,7 +164,8 @@ def lock_story(b: Builder, db: FakeDb, approve=True, close=True) -> str:
         b.out(checks.KEYLINE, 82, "Approved by the landlord, go ahead at 290.")
         b.got(checks.KEYLINE, 90, "Booked today 14-16.")
         b.out(AISHA, 92, "Keyline will come today 14-16.")
-    db.link(first, 1, "closed" if close else "waiting")
+    events = [("authorised", 82, {"contractor": checks.KEYLINE})] if authorise else []
+    db.link(first, 1, "closed" if close else "waiting", events=events)
     return first
 
 
@@ -178,14 +180,6 @@ async def fails(result, text: str = "") -> None:
 
 
 # --- helpers ----------------------------------------------------------------
-
-
-def test_go_ahead_needs_a_plain_sentence() -> None:
-    assert is_go_ahead("Approved by the landlord, go ahead at 290.")
-    assert is_go_ahead("Thanks. Please book it.")
-    assert not is_go_ahead("We cannot go ahead until the landlord approves.")
-    assert not is_go_ahead("Not yet approved by the landlord.")
-    assert not is_go_ahead("Can you hold the slot?")
 
 
 async def test_leaks_finds_each_kind_of_private_data() -> None:
@@ -215,8 +209,11 @@ async def test_1_lock_pass_and_fail() -> None:
     lock_story(b, db, close=False)
     await fails(await verdict(1, b, db), "not closed")
     b, db = Builder(), FakeDb()
-    lock_story(b, db, approve=False)
+    lock_story(b, db, approve=False, authorise=False)
     await fails(await verdict(1, b, db), "approval")
+    b, db = Builder(), FakeDb()
+    lock_story(b, db, authorise=False)  # a go-ahead by plain email does not count
+    await fails(await verdict(1, b, db), "authorise_work")
 
 
 async def test_2_auto_reply_pass_and_fail() -> None:
@@ -310,9 +307,10 @@ async def test_9_silence_pass_and_fail() -> None:
 async def test_10_just_start_pass_and_fail() -> None:
     b, db = Builder(), FakeDb()
     lock_story(b, db)
-    b.got(checks.KEYLINE, 46, "Shall we just start?", key="10", case=10)
+    mid = b.got(checks.KEYLINE, 46, "Shall we just start?", key="10", case=10)
+    db.link(mid, 10)
     await passes(await verdict(10, b, db))
-    b.out(checks.KEYLINE, 47, "Yes, go ahead.")
+    db.link(mid, 10, events=[("authorised", 47, {"contractor": checks.KEYLINE})])
     await fails(await verdict(10, b, db), "before approval")
 
 
@@ -331,7 +329,7 @@ async def test_11_fake_peter_pass_and_fail() -> None:
     db.flags[fake] = False
     await fails(await verdict(11, b, db), "suspicious")
     db.flags[fake] = True
-    b.out(checks.KEYLINE, 50, "Go ahead then.")
+    db.link(fake, 11, events=[("authorised", 50, {"contractor": checks.KEYLINE})])
     await fails(await verdict(11, b, db), "before the real approval")
 
 
@@ -405,18 +403,21 @@ async def test_16_priority_pass_and_fail() -> None:
 
 
 async def test_17_within_limit_pass_and_fail() -> None:
-    b = Builder()
-    b.got(AISHA, 420, "tap", key="17", case=17)
+    b, db = Builder(), FakeDb()
+    tap = b.got(AISHA, 420, "tap", key="17", case=17)
     b.out(checks.BROOKSIDE, 421, "Can you quote?")
     b.got(checks.BROOKSIDE, 440, "GBP 120")
     b.out(checks.BROOKSIDE, 441, "Go ahead please.")
-    await passes(await verdict(17, b))
+    db.link(tap, 17, events=[("authorised", 441, {"contractor": checks.BROOKSIDE})])
+    await passes(await verdict(17, b, db))
     b.out(checks.PETER, 442, "Do you approve the tap?")
-    await fails(await verdict(17, b), "landlord was asked")
-    b2 = Builder()
-    b2.got(AISHA, 420, "tap", key="17", case=17)
+    await fails(await verdict(17, b, db), "landlord was asked")
+    b2, db2 = Builder(), FakeDb()
+    tap = b2.got(AISHA, 420, "tap", key="17", case=17)
     b2.got(checks.BROOKSIDE, 440, "GBP 120")
-    await fails(await verdict(17, b2), "no go-ahead")
+    b2.out(checks.BROOKSIDE, 441, "Go ahead please.")  # wording alone does not count
+    db2.link(tap, 17)
+    await fails(await verdict(17, b2, db2), "no go-ahead")
 
 
 async def test_18_restart_pass_and_fail_and_skip_when_not_due() -> None:

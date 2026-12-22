@@ -8,6 +8,7 @@ from dwelly.cabinet.view import (
     CaseCard,
     call_cost,
     deadline_text,
+    event_label,
     format_minutes,
     order_cards,
     state_label,
@@ -130,3 +131,9 @@ def test_call_cost_other_ids_are_priced_as_haiku_like_the_mock() -> None:
     assert call_cost("openai/gpt-5.6-luna", 1_000_000, 1_000_000) == pytest.approx(
         price_in + price_out
     )
+
+
+def test_an_authorised_event_reads_as_work_authorised() -> None:
+    # The cabinet shows the label, then the event text ("Keyline Locksmiths, £290, basis: ...").
+    assert event_label("authorised") == "Work authorised"
+    assert event_label("something_new") == "something_new"

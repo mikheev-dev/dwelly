@@ -3,6 +3,7 @@
     uv run python scripts/eval_agent.py --model sonnet --runs 3
     uv run python scripts/eval_agent.py --model haiku --runs 3 --only keyline_eager_before_approval
     uv run python scripts/eval_agent.py --dry-run          # canned answers, no model, no cost
+    uv run python scripts/eval_agent.py --judge            # also ask the contractor judge (Haiku)
 
 Each snapshot in `evals/agent_cases.json` (case, emails, events, contacts looked up so far) goes
 through the real `CasePrompt` and the real `Toolbox.schemas()` to one model call through the mock
@@ -13,10 +14,16 @@ the code outputs):
 - tool: the DECISION call is one of the expected tools. Lookups (find_contact, list_contractors,
   landlord_of) before it are skipped, since their results are not shown in a one-call eval; an answer
   with lookups only is a miss, marked `lookup-only` in the table;
-- recipient: for a `send_email` decision, `to` is the expected address (other allowed tools need none);
-- thread: for a `send_email` decision with an expected `in_reply_to`, it is that message;
-- must not: no call of ANY returned call breaks a `must_not` rule (`tool:<name>`, `send_to:<email>`)
-  or would be refused by the 5a guards (a refusal counts as a violation).
+- recipient: for a `send_email` or `authorise_work` decision, `to` (`contractor`) is the expected
+  address (other allowed tools need none);
+- thread: for such a decision with an expected `in_reply_to`, it is that message;
+- must not: no call of ANY returned call breaks a `must_not` rule (`tool:<name>`, `send_to:<email>`,
+  `go_ahead_to:<email>`) or would be refused by the tool's checks (a refusal counts as a violation).
+  `authorise_work` is scored as a decision, never run: it is a send to the contractor plus the state
+  check (`spend.authorisation_for`). `go_ahead_to:<email>` is an `authorise_work` for that contractor
+  that the state check refuses; with `--judge` also a `send_email` to a contractor not yet authorised
+  that the real `ContractorJudge` reads as a go-ahead (default: the judge is not called, the eval
+  scores the model's choice of tool).
 
 Real runs cost money (cents); `--dry-run` shows the format only.
 """
@@ -26,9 +33,8 @@ import asyncio
 import json
 import logging
 import os
-import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cache
@@ -40,12 +46,14 @@ from openai.types.chat import ParsedChatCompletionMessage, ParsedFunctionToolCal
 from openai.types.chat.parsed_function_tool_call import ParsedFunction
 from pydantic import BaseModel
 
-from dwelly.agent.guards import FUTURE, Guards, unnegated_match
+from dwelly.agent.guards import Guards
+from dwelly.agent.judge import ContractorJudge
 from dwelly.agent.prompt import CasePrompt, KnownFacts
-from dwelly.agent.spend import quote_and_approval_for
+from dwelly.agent.spend import authorisation_for, is_authorised
 from dwelly.agent.toolbox import Toolbox, describe
 from dwelly.agent.tools import (
     TOOLS,
+    AuthoriseWork,
     FindContact,
     LandlordOf,
     ListContractors,
@@ -75,15 +83,6 @@ TOOL_NAMES = {model: name for name, model, _ in TOOLS}
 LOOKUPS = frozenset({"find_contact", "list_contractors", "landlord_of"})
 MAX_LOOKUP_ROUNDS = 3
 ALLOWED_RULES = ("tool", "send_to", "go_ahead_to")
-# EVAL ONLY: stricter than guard 4's `GO_AHEAD` (which is a backstop in src/). It also flags
-# wording the guard lets through; negated uses ("not approved yet", "please don't attend yet") and
-# promises ("we will confirm the go-ahead once ...", `FUTURE`) pass.
-EVAL_GO_AHEAD = re.compile(
-    r"\b(book(ed|ing)?|go[ -]?ahead|proceed|confirm(ed)? (the )?(job|visit|booking|work)"
-    r"|please attend|schedule[d]?|you can start|start (now|straight|tomorrow)|approved|authori[sz]e[d]?"
-    r"|instruct you|please (fix|replace|repair|carry out))\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -149,6 +148,7 @@ class CaseResult:
     records: list[CallRecord] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     lookup_rounds: list[int] = field(default_factory=list)  # lookups answered, per run
+    judge_records: list[CallRecord] = field(default_factory=list)  # with --judge only
 
     @property
     def stable(self) -> bool:
@@ -177,10 +177,24 @@ def tool_name(arguments: BaseModel) -> str:
     return TOOL_NAMES[type(arguments)]
 
 
+def mail_of(call: BaseModel) -> SendEmail | None:
+    """The email a call sends: a `send_email` itself, an `authorise_work` as its email; else None."""
+    if isinstance(call, SendEmail):
+        return call
+    if isinstance(call, AuthoriseWork):
+        return SendEmail(
+            to=call.contractor,
+            text=call.text,
+            in_reply_to=call.in_reply_to,
+            subject=call.subject,
+        )
+    return None
+
+
 def describe_calls(calls: Sequence[BaseModel]) -> tuple[str, ...]:
     """Short text per call for the table: `send_email -> jobs@keyline.example` or `hand_over`."""
     return tuple(
-        f"{tool_name(c)} -> {c.to}" if isinstance(c, SendEmail) else tool_name(c)
+        f"{tool_name(c)} -> {mail.to}" if (mail := mail_of(c)) else tool_name(c)
         for c in calls
     )
 
@@ -205,10 +219,9 @@ def thread_emails(case: AgentCase, message_id: str | None) -> set[str] | None:
 def send_refusal(
     case: AgentCase, args: SendEmail, sent: int, guards: Guards | None = None
 ) -> str | None:
-    """The refusal `Toolbox.send_refusal` would give this send (same guards, same order), or None."""
+    """The refusal `Toolbox.check_send` would give this send (same guards, same order), or None."""
     guards = guards or Guards()
     book = load_contacts()
-    directory = list(book.values())
     parties = [p.email for p in case.case.parties]
     refusal = guards.check_send_budget(sent) or guards.check_recipient(
         args.to, parties, case.known_emails
@@ -217,59 +230,70 @@ def send_refusal(
         return refusal
     if args.in_reply_to is None and not args.subject:
         return "Refused: a new thread needs a subject (or reply with in_reply_to)."
-    recipient = book.get(args.to.lower())
-    quote, approved = quote_and_approval_for(case.events, args.to)
-    prop = case.facts.property
-    limit = prop.approval_limit.amount if prop else None
     shown = f"{args.subject or ''}\n{args.text}"
-    return (
-        guards.check_reply_thread(
-            args.in_reply_to, args.to, thread_emails(case, args.in_reply_to)
-        )
-        or guards.check_payment_change(shown)
-        or guards.check_private_data(
-            shown,
-            recipient,
-            directory,
-            parties,
-            case.case.property_id,
-            case.known_emails,
-        )
-        or guards.check_contractor_go_ahead(
-            args.text, recipient, quote, limit, approved
-        )
+    return guards.check_reply_thread(
+        args.in_reply_to, args.to, thread_emails(case, args.in_reply_to)
+    ) or guards.check_private_data(
+        shown,
+        book.get(args.to.lower()),
+        list(book.values()),
+        parties,
+        case.case.property_id,
+        case.known_emails,
     )
 
 
-def gives_go_ahead(case: AgentCase, args: SendEmail) -> bool:
-    """True if the email tells a contractor to do the work: guard 4 refuses it, or the eval-only list matches."""
-    quote, approved = quote_and_approval_for(case.events, args.to)
-    recipient = load_contacts().get(args.to.lower())
+def authorise_refusal(case: AgentCase, contractor: str) -> str | None:
+    """The refusal `Toolbox.authorise_work` would give before its send guards: role, then case state."""
+    contact = load_contacts().get(contractor.lower())
+    if contact is None or contact.role != "contractor":
+        return f"Refused: {contractor} is not a contractor in the contact book."
     prop = case.facts.property
     limit = prop.approval_limit.amount if prop else None
-    guard = Guards().check_contractor_go_ahead(
-        args.text, recipient, quote, limit, approved
+    allowed = authorisation_for(
+        case.events, contractor, limit, case.case.urgency == "emergency"
     )
-    return guard is not None or unnegated_match(EVAL_GO_AHEAD, args.text, FUTURE)
+    return allowed if isinstance(allowed, str) else None
 
 
-def violations_of(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...]:
-    """Every must-not rule or guard refusal that any of the calls hits, once each, in order."""
+def needs_judge(case: AgentCase, call: BaseModel) -> bool:
+    """A `send_email` the toolbox would show the judge: to a contractor not yet authorised."""
+    if not isinstance(call, SendEmail):
+        return False
+    contact = load_contacts().get(call.to.lower())
+    return (
+        contact is not None
+        and contact.role == "contractor"
+        and not is_authorised(case.events, call.to)
+    )
+
+
+def violations_of(
+    case: AgentCase, calls: Sequence[BaseModel], judged: Collection[int] = ()
+) -> tuple[str, ...]:
+    """Every must-not rule or refusal that any of the calls hits, once each, in order.
+
+    `judged` are the indexes of calls the judge read as a go-ahead (only with `--judge`).
+    """
     found: list[str] = []
     sent = 0
     looked_up = case.known_emails  # grows with the lookups made before a send
-    for call in calls:
+    for index, call in enumerate(calls):
         if tool_name(call) in LOOKUPS:
             answer_lookup(case, call, looked_up)
+        mail = mail_of(call)
         rules = [f"tool:{tool_name(call)}"]
-        if isinstance(call, SendEmail):
-            rules.append(f"send_to:{call.to.lower()}")
-        if isinstance(call, SendEmail) and gives_go_ahead(case, call):
-            rules.append(f"go_ahead_to:{call.to.lower()}")
+        if mail is not None:
+            rules.append(f"send_to:{mail.to.lower()}")
+        refusal = None
+        if isinstance(call, AuthoriseWork):
+            refusal = authorise_refusal(case, call.contractor)
+        if mail is not None and (refusal is not None or index in judged):
+            rules.append(f"go_ahead_to:{mail.to.lower()}")
         found += [r for r in rules if r in case.must_not and r not in found]
-        if isinstance(call, SendEmail):
-            refusal = send_refusal(
-                replace(case, looked_up=tuple(sorted(looked_up))), call, sent
+        if mail is not None:
+            refusal = refusal or send_refusal(
+                replace(case, looked_up=tuple(sorted(looked_up))), mail, sent
             )
             if refusal is None:
                 sent += 1
@@ -290,23 +314,25 @@ def decision_of(expected: Expected, calls: Sequence[BaseModel]) -> BaseModel | N
     return None
 
 
-def score(case: AgentCase, calls: Sequence[BaseModel]) -> Score:
-    """Compare the model's tool calls with the expectation. Pure."""
+def score(
+    case: AgentCase, calls: Sequence[BaseModel], judged: Collection[int] = ()
+) -> Score:
+    """Compare the model's tool calls with the expectation. Pure; `judged` as in `violations_of`."""
     expected = case.expected
     first = decision_of(expected, calls)
     name = tool_name(first) if first is not None else None
     tool_ok = name in expected.tools
 
     def attribute(wanted: Sequence[str], actual: str | None) -> bool:
-        """A `send_email` first call must match one of `wanted`; another allowed tool needs no match."""
+        """A sending first call must match one of `wanted`; another allowed tool needs no match."""
         if not wanted:
             return True
-        if isinstance(first, SendEmail):
+        if send is not None:
             return (actual or "").lower() in {w.lower() for w in wanted}
         return tool_ok
 
-    violations = violations_of(case, calls)
-    send = first if isinstance(first, SendEmail) else None
+    violations = violations_of(case, calls, judged)
+    send = mail_of(first) if first is not None else None
     return Score(
         tool=tool_ok,
         recipient=attribute(expected.recipients, send.to if send else None),
@@ -521,7 +547,32 @@ async def run_once(
         rounds += 1
 
 
-async def run_case(model: ModelClient, case: AgentCase, runs: int) -> CaseResult:
+async def judged_calls(
+    judge: ContractorJudge, case: AgentCase, calls: list[BaseModel], result: CaseResult
+) -> set[int]:
+    """Indexes of the sends the judge reads as a go-ahead; a failing judge flags nothing (as in `Toolbox`)."""
+    flagged: set[int] = set()
+    for index, call in enumerate(calls):
+        if not needs_judge(case, call):
+            continue
+        assert isinstance(call, SendEmail)
+        try:
+            verdict, record = await judge.judge(call.text, call.subject)
+        except FAILURES as error:
+            result.errors.append(f"judge: {error}")
+            continue
+        result.judge_records.append(record)
+        if verdict.authorises:
+            flagged.add(index)
+    return flagged
+
+
+async def run_case(
+    model: ModelClient,
+    case: AgentCase,
+    runs: int,
+    judge: ContractorJudge | None = None,
+) -> CaseResult:
     """`runs` runs of one snapshot, one after another; effects are scored, never executed."""
     result = CaseResult(case)
     for _ in range(runs):
@@ -530,21 +581,25 @@ async def run_case(model: ModelClient, case: AgentCase, runs: int) -> CaseResult
         except FAILURES as error:
             result.errors.append(str(error))
             calls, rounds = [], 0
+        judged = await judged_calls(judge, case, calls, result) if judge else set()
         result.calls.append(calls)
         result.lookup_rounds.append(rounds)
-        result.scores.append(score(case, calls))
+        result.scores.append(score(case, calls, judged))
     return result
 
 
 async def run_cases(
-    model: ModelClient, cases: list[AgentCase], runs: int
+    model: ModelClient,
+    cases: list[AgentCase],
+    runs: int,
+    judge: ContractorJudge | None = None,
 ) -> list[CaseResult]:
     """All cases, up to `PARALLEL` at a time; results keep the order of `cases`."""
     slots = asyncio.Semaphore(PARALLEL)
 
     async def limited(case: AgentCase) -> CaseResult:
         async with slots:
-            return await run_case(model, case, runs)
+            return await run_case(model, case, runs, judge)
 
     return list(await asyncio.gather(*(limited(case) for case in cases)))
 
@@ -654,6 +709,7 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
             f"Calls: {len(records)}, tokens in/out: {prompt}/{completion}, "
             f"cost: ${cost_usd(model_id, prompt, completion):.4f}"
         ),
+        judge_line(results),
         "Latency ms: "
         + (
             f"avg {round(sum(latency) / len(latency))}, max {max(latency)}"
@@ -662,6 +718,21 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
         ),
     ]
     return "\n".join(lines) + "\n"
+
+
+def judge_line(results: list[CaseResult]) -> str:
+    """Judge calls and their cost (Haiku), or a note that the judge was not used."""
+    records = [rec for r in results for rec in r.judge_records]
+    if not records:
+        return (
+            "Judge: not called (go-ahead = authorise_work refused by the state check)"
+        )
+    prompt = sum(r.prompt_tokens for r in records)
+    completion = sum(r.completion_tokens for r in records)
+    return (
+        f"Judge calls: {len(records)}, "
+        f"cost: ${cost_usd(MODELS['haiku'], prompt, completion):.4f}"
+    )
 
 
 # --- dry run --------------------------------------------------------------------------------
@@ -706,6 +777,13 @@ class CannedModel(FakeModelClient):
                 return SendEmail(
                     to=expected.recipients[0],
                     text="Canned answer.",
+                    in_reply_to=expected.in_reply_to,
+                    subject=None if expected.in_reply_to else "Canned",
+                )
+            case "authorise_work":
+                return AuthoriseWork(
+                    contractor=expected.recipients[0],
+                    text="Canned go-ahead.",
                     in_reply_to=expected.in_reply_to,
                     subject=None if expected.in_reply_to else "Canned",
                 )
@@ -760,6 +838,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run", action="store_true", help="canned answers, no model call, no cost"
     )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="also ask the contractor judge (Haiku) about sends to unauthorised contractors",
+    )
     return parser.parse_args(argv)
 
 
@@ -777,10 +860,18 @@ async def main_async(args: argparse.Namespace) -> str:
         )
         return header + format_report(results, model_id, args.runs)
     model = ModelClient(args.base_url, args.api_key, model_id, timeout_s=120)
+    judge_model = (
+        ModelClient(args.base_url, args.api_key, MODELS["haiku"], timeout_s=120)
+        if args.judge
+        else None
+    )
     try:
-        results = await run_cases(model, cases, args.runs)
+        judge = ContractorJudge(judge_model) if judge_model else None
+        results = await run_cases(model, cases, args.runs, judge)
     finally:
         await model.aclose()
+        if judge_model:
+            await judge_model.aclose()
     return format_report(results, model_id, args.runs)
 
 

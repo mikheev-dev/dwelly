@@ -1,7 +1,9 @@
 """The case agent's tools: `Toolbox`, bound to one case and one run.
 
 The model chooses the steps; the tools enforce the agency's content rules in code (`guards`) and
-every refusal comes back to the model as text. The tool loop (`CaseAgent`, `agent/loop.py`) uses
+every refusal comes back to the model as text. A go-ahead to a contractor is its own tool,
+`authorise_work`, checked on case state (`spend.authorisation_for`); an ordinary email to a contractor
+who is not authorised yet is shown to `ContractorJudge` first (phase 5e). The tool loop (`CaseAgent`, `agent/loop.py`) uses
 `Toolbox.schemas()` for the model call and `Toolbox.dispatch()` for each tool call, after its own
 `gate` (news, case taken, triage pending, send budget). The schemas need no instance, so the
 next-action eval can show them to a model without executing. Emails go out through `Outbox` (D20).
@@ -11,16 +13,25 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import openai
 from openai import pydantic_function_tool
 from openai.types.chat import ParsedFunctionToolCall
 from pydantic import BaseModel
 
 from dwelly.agent.guards import Guards, format_amount
+from dwelly.agent.judge import ContractorJudge
 from dwelly.agent.outbox import Outbox
 from dwelly.agent.prompt import contact_line, strip_quoted
-from dwelly.agent.spend import quote_and_approval_for, recorded_quotes
+from dwelly.agent.spend import (
+    Authorisation,
+    authorisation_for,
+    authorised_text,
+    is_authorised,
+    recorded_quotes,
+)
 from dwelly.agent.tools import (
     TOOLS,
+    AuthoriseWork,
     Close,
     FindContact,
     HandOver,
@@ -35,6 +46,7 @@ from dwelly.agent.tools import (
 from dwelly.core.log import log_context
 from dwelly.mail.api import ApiError, MailboxApi
 from dwelly.mail.wire import Contact, parse_time
+from dwelly.model.client import ModelError
 from dwelly.store.records import Party
 from dwelly.store.store import Store
 
@@ -51,7 +63,8 @@ class Toolbox:
     """The tools of one case agent run, with their guards.
 
     Built per run: it keeps the number of emails the model sent and the contacts looked up in this
-    run. `dispatch` runs a model's tool call; `run_parsed` runs one parsed argument model.
+    run. `dispatch` runs a model's tool call; `run_parsed` runs one parsed argument model. Without a
+    `judge` (tests, the eval) emails to contractors are not judged.
     """
 
     def __init__(
@@ -61,12 +74,14 @@ class Toolbox:
         store: Store,
         api: MailboxApi,
         guards: Guards | None = None,
+        judge: ContractorJudge | None = None,
     ) -> None:
         self.case_id = case_id
         self.run_id = run_id
         self.store = store
         self.api = api
         self.guards = guards or Guards()
+        self.judge = judge
         self.outbox = Outbox(store, api)
         self.sent = 0  # emails the model sent in this run (its budget); staff text does not count
         # a POST failed ambiguously: nothing more is sent in this run
@@ -79,6 +94,7 @@ class Toolbox:
             ListContractors: self.list_contractors,
             LandlordOf: self.landlord_of,
             SendEmail: self.send_email,
+            AuthoriseWork: self.authorise_work,
             RecordQuote: self.record_quote,
             RecordApproval: self.record_approval,
             WaitFor: self.wait_for,
@@ -190,13 +206,59 @@ class Toolbox:
             return ToolResult(f"No landlord found for {args.property_id}.")
         return ToolResult("\n".join(describe(c, args.property_id) for c in landlords))
 
-    # --- send_email -----------------------------------------------------------------------------
+    # --- send_email and authorise_work ------------------------------------------------------------
 
     async def send_email(self, args: SendEmail) -> ToolResult:
-        """Check the guards, then send through `Outbox`; a send that may have gone out counts."""
-        refusal = await self.check_send(args)
+        """Check the guards (and the judge, for a contractor not yet authorised), then send."""
+        refusal = await self.check_send(args) or await self.judge_refusal(args)
         if refusal is not None:
             return self.refuse("send_email", refusal)
+        return await self.deliver(args)
+
+    async def authorise_work(self, args: AuthoriseWork) -> ToolResult:
+        """Check the case state, then the send guards; send the go-ahead and record `authorised`."""
+        contact = await self.contact_for(args.contractor)
+        if contact is None or contact.role != "contractor":
+            return self.refuse(
+                "authorise_work",
+                f"Refused: {args.contractor} is not a contractor in the contact book; "
+                "authorise_work is only for a contractor.",
+            )
+        allowed = await self.authorisation(args.contractor)
+        mail = SendEmail(
+            to=args.contractor,
+            text=args.text,
+            in_reply_to=args.in_reply_to,
+            subject=args.subject,
+        )
+        refusal = allowed if isinstance(allowed, str) else await self.check_send(mail)
+        if refusal is not None:
+            return self.refuse("authorise_work", refusal)
+        assert isinstance(allowed, Authorisation)
+        result = await self.deliver(mail)
+        if result.ok:
+            await self.store.record_authorisation(
+                self.case_id,
+                args.contractor,
+                allowed.amount,
+                allowed.basis,
+                authorised_text(contact.name, allowed),
+            )
+        return result
+
+    async def authorisation(self, contractor: str) -> Authorisation | str:
+        """`spend.authorisation_for` on the case as it is now: events, property limit, urgency."""
+        case = await self.store.case(self.case_id)
+        assert case is not None, f"case {self.case_id} vanished"
+        return authorisation_for(
+            await self.store.case_events(self.case_id),
+            contractor,
+            await self.approval_limit_of(case.property_id),
+            case.urgency == "emergency",
+        )
+
+    async def deliver(self, args: SendEmail) -> ToolResult:
+        """Send a checked email through `Outbox`; a send that may have gone out counts."""
         contact = await self.contact_for(args.to)
         to = Party(args.to, contact.role, contact.name) if contact else Party(args.to)
         result = await self.outbox.send(
@@ -213,7 +275,7 @@ class Toolbox:
         return ToolResult(result.text, ok=result.sent)
 
     async def check_send(self, args: SendEmail) -> str | None:
-        """The first rule that says no to this email, or None: budget, recipient, thread, content, spend."""
+        """The first rule that says no to this email, or None: budget, recipient, thread, personal data."""
         guards = self.guards
         refusal = self.budget_refusal()
         if refusal:
@@ -229,31 +291,50 @@ class Toolbox:
         thread = None
         if args.in_reply_to is not None:
             thread = await self.store.thread_addresses(args.in_reply_to)
-        recipient = await self.contact_for(args.to)
-        quote_amount, approved = quote_and_approval_for(
-            await self.store.case_events(self.case_id), args.to
-        )
         shown = (
             f"{args.subject or ''}\n{args.text}"  # the subject is checked like the text
         )
+        return guards.check_reply_thread(
+            args.in_reply_to, args.to, thread
+        ) or guards.check_private_data(
+            shown,
+            await self.contact_for(args.to),
+            await self.all_contacts(),
+            parties,
+            case.property_id,
+            self.looked_up,
+        )
+
+    async def judge_refusal(self, args: SendEmail) -> str | None:
+        """Ask the judge about an email to a contractor who has no `authorised` event yet.
+
+        A judge that fails lets the email through (logged): the state check of `authorise_work`
+        is the rule, the judge only a second line. Its model call is stored like any other.
+        """
+        recipient = await self.contact_for(args.to)
+        if self.judge is None or recipient is None or recipient.role != "contractor":
+            return None
+        if is_authorised(await self.store.case_events(self.case_id), args.to):
+            return None
+        try:
+            verdict, record = await self.judge.judge(args.text, args.subject)
+        except (ModelError, openai.OpenAIError) as error:
+            logger.warning(
+                "toolbox: contractor judge failed, email let through: %s", error
+            )
+            failed = getattr(error, "record", None)
+            if failed is not None:
+                await self.store.record_model_call(
+                    failed, self.case_id, error=str(error), run_id=self.run_id
+                )
+            return None
+        await self.store.record_model_call(record, self.case_id, run_id=self.run_id)
+        if not verdict.authorises:
+            return None
         return (
-            guards.check_reply_thread(args.in_reply_to, args.to, thread)
-            or guards.check_payment_change(shown)
-            or guards.check_private_data(
-                shown,
-                recipient,
-                await self.all_contacts(),
-                parties,
-                case.property_id,
-                self.looked_up,
-            )
-            or guards.check_contractor_go_ahead(
-                args.text,
-                recipient,
-                quote_amount,
-                await self.approval_limit_of(case.property_id),
-                approved,
-            )
+            f"Refused: this email reads as a go-ahead to the contractor ({verdict.reason}). "
+            "To authorise work use authorise_work; to ask about price, time or access, "
+            "word it as a question."
         )
 
     # --- quotes and approvals -------------------------------------------------------------------
@@ -272,13 +353,9 @@ class Toolbox:
             )
         sender = await self.contact_for(message.from_.email)
         new_text = strip_quoted(message.text)
-        refusal = (
-            self.guards.check_quote_source(
-                sender, args.contractor, message.direction == "inbound"
-            )
-            or self.guards.check_quote_amount(args.amount, new_text)
-            or self.guards.check_payment_change(new_text)
-        )
+        refusal = self.guards.check_quote_source(
+            sender, args.contractor, message.direction == "inbound"
+        ) or self.guards.check_quote_amount(args.amount, new_text)
         if refusal:
             return self.refuse("record_quote", refusal)
         await self.store.record_quote(
@@ -304,8 +381,8 @@ class Toolbox:
             else None
         )
         sender = await self.contact_for(message.from_.email)
-        # An approval must cover the latest quote of ANY contractor (stricter than guard 4, which
-        # looks at the quote of the contractor being written to): see `quote_and_approval_for`.
+        # An approval must cover the latest quote of ANY contractor (stricter than authorise_work,
+        # which looks at the quote of the contractor it authorises): see `authorisation_for`.
         refusal = self.guards.check_approval(
             sender,
             message.direction == "inbound",
@@ -314,7 +391,7 @@ class Toolbox:
             quotes[-1].amount if quotes else None,
             parse_time(message.date),
             parse_time(quote_mail.date) if quote_mail else None,
-        ) or self.guards.check_payment_change(strip_quoted(message.text))
+        )
         if refusal:
             return self.refuse("record_approval", refusal)
         assert sender is not None  # check_approval refuses an unknown sender

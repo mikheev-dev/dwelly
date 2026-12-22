@@ -173,6 +173,9 @@ def test_agent_rules_text_adds_the_tool_rules_to_the_agency_rules() -> None:
     assert "bank" in text
     assert "do not ask the landlord again" in text
     assert "flagged suspicious" in text
+    assert "only through authorise_work" in text
+    assert "ask the contractor for the price" in text
+    assert "new email with a subject" in text
 
 
 # --- phase 5b: the emergency acknowledgement -------------------------------------------------------
