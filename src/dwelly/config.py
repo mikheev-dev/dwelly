@@ -131,3 +131,15 @@ class MockSettings(EnvSettings):
         if key is None or not key.get_secret_value():
             raise ConfigError("missing environment variable ANTHROPIC_API_KEY")
         return key.get_secret_value()
+
+
+class CabinetSettings(EnvSettings):
+    """Settings of the operator cabinet: only the database (it never calls the mail API)."""
+
+    database_url: Annotated[
+        SecretStr, Field(min_length=1, description="a PostgreSQL URL")
+    ]
+    # Tests point the cabinet at a temporary schema; unset means the default `public`.
+    schema_name: Annotated[
+        str | None, Field(validation_alias="DWELLY_SCHEMA", description="a schema name")
+    ] = None

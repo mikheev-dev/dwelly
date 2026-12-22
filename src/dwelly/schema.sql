@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS case_messages (
 
 -- A case's history, one row per happening (linked email, operator decision, quote, ...).
 -- `seq` is global and increasing, so it orders events across cases; events of kind 'email' and
--- 'decision' make a case need a run (see `handled_upto`). `data` holds kind-specific details,
+-- 'decision' (and the cabinet's 'operator_decision') make a case need a run (see `handled_upto`). `data` holds kind-specific details,
 -- `sim_time` is the mock's simulated time when known.
 CREATE TABLE IF NOT EXISTS events (
     seq      bigserial PRIMARY KEY,

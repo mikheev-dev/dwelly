@@ -21,8 +21,9 @@ from dwelly.wire import Message, parse_time
 logger = logging.getLogger(__name__)
 
 CURSOR_KEY = "cursor"
-# Events of these kinds make a case need a run (linked email, operator decision).
-RUN_EVENT_KINDS = ["email", "decision"]
+# Events of these kinds make a case need a run (linked email, operator decision; the cabinet
+# writes `operator_decision`).
+RUN_EVENT_KINDS = ["email", "decision", "operator_decision"]
 # Case urgency, most urgent first: the claim order. Defined by `policy.Urgency`; `schema.sql`
 # has the same list in a CHECK, and a test keeps them equal.
 URGENCIES = tuple(urgency.value for urgency in Urgency)
