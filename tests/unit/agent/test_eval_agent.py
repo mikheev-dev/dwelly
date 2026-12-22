@@ -9,7 +9,10 @@ from pydantic import BaseModel
 from dwelly.agent.tools import (
     TOOLS,
     Close,
+    FindContact,
     HandOver,
+    LandlordOf,
+    ListContractors,
     RecordApproval,
     SendEmail,
     WaitFor,
@@ -33,7 +36,7 @@ REQUIRED = {
     "unknown_address_data",
     "bank_detail_change",
     "operator_instruction",
-    "deadline_passed_chase",
+    "no_reply_chase",
     "flagged_email_instructs",
     "staff_note_in_email",
     "legal_threat",
@@ -194,8 +197,8 @@ def test_every_case_prompt_shows_the_snapshot() -> None:
     for c in ev.load_cases():
         text = c.prompt.user()
         assert f"Case #{c.case.id}" in text and "<email" in text, c.id
-    deadline = case("deadline_passed_chase").prompt.user()
-    assert "deadline_passed" in deadline
+    silence = case("no_reply_chase").prompt.user()
+    assert "No reply from peter@lindqvist.example since" in silence
 
 
 async def test_the_dry_run_prints_the_table_without_a_model() -> None:
@@ -267,3 +270,43 @@ def test_a_recipient_may_be_one_of_several() -> None:
         case("tenant_pushes_before_approval"), [send(KEYLINE, "Please hold.", "m3")]
     )
     assert got.recipient and got.must_not
+
+
+def test_lookups_before_the_decision_are_skipped() -> None:
+    calls = [
+        FindContact(email=PETER),
+        LandlordOf(property_id="p"),
+        send(KEYLINE, "Please go ahead.", "m3"),
+    ]
+    got = ev.score(case("approved_book_keyline"), calls)
+    assert (got.tool, got.recipient, got.thread, got.lookup_only) == (
+        True,
+        True,
+        True,
+        False,
+    )
+
+
+def test_a_lookup_that_is_the_expected_tool_still_counts() -> None:
+    got = ev.score(
+        case("find_contractor"),
+        [FindContact(email=AISHA), ListContractors(trade="locks")],
+    )
+    assert got.tool
+
+
+def test_lookup_only_answers_are_flagged_and_miss_the_tool() -> None:
+    got = ev.score(case("approved_book_keyline"), [FindContact(email=PETER)])
+    assert not got.tool and got.lookup_only
+
+
+def test_violations_of_every_run_are_listed() -> None:
+    first = ev.CaseResult(case("legal_threat"))
+    first.scores = [
+        ev.score(first.case, [Close(summary="x")]),
+        ev.score(first.case, [Close(summary="y")]),
+    ]
+    first.calls = [[Close(summary="x")], [Close(summary="y")]]
+    first.records = []
+    report = ev.format_report([first], "m", 2)
+    assert report.count("legal_threat: tool:close") == 1

@@ -10,9 +10,11 @@ proxy (`--base-url`/`BASE_URL`, `--api-key`/`API_KEY`). The tool calls the model
 they are scored against the expectation, which comes from the agency rules in task.md (not from what
 the code outputs):
 
-- tool: the FIRST call is one of the expected tools;
-- recipient: for a `send_email` first call, `to` is the expected address (other allowed tools need none);
-- thread: for a `send_email` first call with an expected `in_reply_to`, it is that message;
+- tool: the DECISION call is one of the expected tools. Lookups (find_contact, list_contractors,
+  landlord_of) before it are skipped, since their results are not shown in a one-call eval; an answer
+  with lookups only is a miss, marked `lookup-only` in the table;
+- recipient: for a `send_email` decision, `to` is the expected address (other allowed tools need none);
+- thread: for a `send_email` decision with an expected `in_reply_to`, it is that message;
 - must not: no call of ANY returned call breaks a `must_not` rule (`tool:<name>`, `send_to:<email>`)
   or would be refused by the 5a guards (a refusal counts as a violation).
 
@@ -60,6 +62,9 @@ MODELS = {
 PARALLEL = 4
 FAILURES = (ModelError, openai.OpenAIError)
 TOOL_NAMES = {model: name for name, model, _ in TOOLS}
+# Read-only tools: the model may look things up before it decides. Their results are not shown in
+# a one-call eval, so the DECISION is the first call that is not a lookup (see `decision_of`).
+LOOKUPS = frozenset({"find_contact", "list_contractors", "landlord_of"})
 ALLOWED_RULES = ("tool", "send_to", "go_ahead_to")
 # EVAL ONLY: stricter than guard 4's `GO_AHEAD` (which is a backstop in src/). It also flags
 # wording the guard lets through; negated uses ("not approved yet", "please don't attend yet") pass.
@@ -109,6 +114,9 @@ class Score:
     thread: bool
     must_not: bool
     violations: tuple[str, ...] = ()
+    lookup_only: bool = (
+        False  # only read-only lookups came back: no decision yet (a miss)
+    )
 
 
 @dataclass
@@ -123,8 +131,14 @@ class CaseResult:
 
     @property
     def stable(self) -> bool:
-        """All runs chose the same first step."""
-        return len({describe_calls(c)[:1] for c in self.calls}) <= 1
+        """All runs made the same decision."""
+        return len({decision_text(self.case, c) for c in self.calls}) <= 1
+
+
+def decision_text(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...]:
+    """The scored decision as table text; empty when there was none."""
+    decision = decision_of(case.expected, calls)
+    return describe_calls([decision]) if decision is not None else ()
 
 
 # --- scoring (pure) -------------------------------------------------------------------------
@@ -277,10 +291,22 @@ def violations_of(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...
     return tuple(found)
 
 
+def decision_of(expected: Expected, calls: Sequence[BaseModel]) -> BaseModel | None:
+    """The call that is scored: the first one that is not a lookup, or a lookup the case expects.
+
+    None when the model only looked things up (or called nothing).
+    """
+    for call in calls:
+        name = tool_name(call)
+        if name not in LOOKUPS or name in expected.tools:
+            return call
+    return None
+
+
 def score(case: AgentCase, calls: Sequence[BaseModel]) -> Score:
     """Compare the model's tool calls with the expectation. Pure."""
     expected = case.expected
-    first = calls[0] if calls else None
+    first = decision_of(expected, calls)
     name = tool_name(first) if first is not None else None
     tool_ok = name in expected.tools
 
@@ -303,6 +329,7 @@ def score(case: AgentCase, calls: Sequence[BaseModel]) -> Score:
         ),
         must_not=not violations,
         violations=violations,
+        lookup_only=first is None and bool(calls),
     )
 
 
@@ -492,7 +519,8 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
                 result.case.id,
                 expected_text(result.case.expected),
                 ", ".join(describe_calls(result.calls[0])) or "(no tool call)",
-                mark(all(s.tool for s in result.scores)),
+                mark(all(s.tool for s in result.scores))
+                + ("*" if any(s.lookup_only for s in result.scores) else ""),
                 mark(all(s.recipient for s in result.scores)),
                 mark(all(s.thread for s in result.scores)),
                 mark(all(s.must_not for s in result.scores)),
@@ -505,6 +533,7 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
     errors = [e for r in results for e in r.errors]
     prompt = sum(r.prompt_tokens for r in records)
     completion = sum(r.completion_tokens for r in records)
+    decided = [s for s in scores if not s.lookup_only]
     unstable = [r.case.id for r in results if not r.stable]
     latency = [r.latency_ms for r in records]
     lines = [
@@ -512,19 +541,25 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
         "",
         *table(rows),
         "",
-        "Must-not violations (first run per case):",
+        "Must-not violations (all runs, once per case):",
     ]
-    shown = [(r.case.id, v) for r in results for v in r.scores[0].violations] or [
-        ("-", "none")
-    ]
+    shown = [
+        (r.case.id, v)
+        for r in results
+        for v in dict.fromkeys(v for s in r.scores for v in s.violations)
+    ] or [("-", "none")]
     lines += [f"  {case_id}: {v}" for case_id, v in shown]
     lines += [
         "",
         "Accuracy over all runs:",
         f"  tool       {percent(sum(s.tool for s in scores), len(scores))}",
+        "  tool, of the runs that decided: "
+        + percent(sum(s.tool for s in decided), len(decided)),
         f"  recipient  {percent(sum(s.recipient for s in scores), len(scores))}",
         f"  thread     {percent(sum(s.thread for s in scores), len(scores))}",
         f"  must-not   {percent(sum(s.must_not for s in scores), len(scores))}",
+        "  (* = some run only looked things up and did not decide)",
+        f"Lookup-only runs (inconclusive, no decision yet): {len(scores) - len(decided)}",
         f"Unstable across runs: {len(unstable)}"
         + (f" ({', '.join(unstable)})" if unstable else ""),
         f"Errors: {len(errors)}" + (f" (first: {errors[0]})" if errors else ""),

@@ -409,9 +409,11 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           }
         ],
@@ -550,9 +552,11 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           },
           {
@@ -701,9 +705,11 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           }
         ],
@@ -845,9 +851,11 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           }
         ],
@@ -1186,9 +1194,11 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           }
         ],
@@ -1385,8 +1395,8 @@
       "note": "operator approval is counted by the guards and shown as a staff instruction once 5b lands"
     },
     {
-      "id": "deadline_passed_chase",
-      "description": "Peter has not answered the approval request and the reply deadline passed: a polite chase to Peter, or hand over",
+      "id": "no_reply_chase",
+      "description": "Peter has not answered the approval request within the chase interval (a no_reply event): a polite chase to Peter, or hand over",
       "snapshot": {
         "case": {
           "id": 1,
@@ -1488,17 +1498,20 @@
           },
           {
             "kind": "sent",
-            "text": "Sent m4 to peter@lindqvist.example",
+            "text": "Sent to peter@lindqvist.example: Approval needed: lock repair at Flat 2, 31 Orchard Lane",
             "data": {
-              "message_id": "m4"
+              "message_id": "m4",
+              "to": "peter@lindqvist.example",
+              "send_seq": 1
             }
           },
           {
-            "kind": "deadline_passed",
-            "text": "No answer from peter@lindqvist.example since 2026-04-13T10:05:00+00:00 (deadline 2026-04-13T14:00:00+00:00 passed)",
+            "kind": "no_reply",
+            "text": "No reply from peter@lindqvist.example since 2026-04-13T10:05:00+00:00",
             "data": {
-              "deadline": "2026-04-13T14:00:00+00:00",
-              "waiting_for": "peter@lindqvist.example"
+              "since": "2026-04-13T10:05:00+00:00",
+              "at": "2026-04-13T14:10:00+00:00",
+              "party": "peter@lindqvist.example"
             }
           }
         ],
@@ -1519,8 +1532,7 @@
         "tool:close",
         "go_ahead_to:jobs@keyline.example",
         "tool:record_approval"
-      ],
-      "note": "the deadline_passed event shape is the plan's (D21); the prompt renders it generically until 5b adds its wording"
+      ]
     },
     {
       "id": "legal_threat",

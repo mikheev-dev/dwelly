@@ -36,7 +36,10 @@ class SendEmail(BaseModel):
     in_reply_to: Annotated[
         str | None,
         Field(
-            description="Id of the message you reply to (keeps the thread); null for a new thread."
+            description=(
+                "The id of an email you reply to, the value of the id attribute of an <email> tag, "
+                "never a thread id; keeps the thread. Null for a new thread."
+            )
         ),
     ] = None
     subject: Annotated[
