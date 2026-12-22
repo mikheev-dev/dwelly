@@ -48,6 +48,14 @@ REPLY_HOURS: dict[Urgency, int] = {
     Urgency.ROUTINE: 24,
 }
 
+# Hours of silence (simulated time) after which the agent is asked again about a case it waits on
+# (D21). An answer from the awaited party ends the wait; the next `no_reply` comes one interval later.
+CHASE_AFTER: dict[Urgency, int] = {
+    Urgency.EMERGENCY: 1,
+    Urgency.URGENT: 2,
+    Urgency.ROUTINE: 12,
+}
+
 # Topics that go to a person whatever the urgency.
 HANDOVER_TOPICS = frozenset(
     {Topic.LEGAL, Topic.AGENCY_COMPLAINT, Topic.PAYMENT_DISPUTE}
@@ -108,6 +116,23 @@ MAX_SENDS_PER_RUN = 3
 def approval_covers(approved: float, quote: float) -> bool:
     """A landlord's approval covers a quote when it is at least as much as the quote."""
     return approved >= quote
+
+
+def emergency_ack_text(name: str | None) -> str:
+    """The fixed acknowledgement sent by code to the reporter of an emergency (no model).
+
+    Received, a person is on it, and what to do if anyone is in danger. Product decision of
+    2026-12-22; change the wording here.
+    """
+    greeting = f"Dear {name}," if name else "Hello,"
+    return (
+        f"{greeting}\n\n"
+        "We have received your message about an emergency. A member of staff has it now and "
+        "will contact you directly.\n\n"
+        "If anyone is in danger, call 999 now. If you smell gas, leave the property and call "
+        "the National Gas Emergency Service on 0800 111 999.\n\n"
+        "Northgate Lettings"
+    )
 
 
 def agent_rules_text() -> str:

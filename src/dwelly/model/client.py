@@ -21,13 +21,17 @@ Messages = list[dict[str, Any]]
 class ModelError(Exception):
     """The model answered, but not with usable structured output.
 
-    The message names the purpose and the reason, never the model's text.
+    The message names the purpose and the reason, never the model's text. `record` is the
+    paid call behind it (None when no call was made), so the caller can still store it.
     """
 
-    def __init__(self, purpose: str, reason: str) -> None:
+    def __init__(
+        self, purpose: str, reason: str, record: CallRecord | None = None
+    ) -> None:
         super().__init__(f"{purpose}: {reason}")
         self.purpose = purpose
         self.reason = reason
+        self.record = record
 
 
 @dataclass(frozen=True)
@@ -74,17 +78,17 @@ class ModelClient:
         Raises `ModelError` for a refusal, empty content or output that fails the schema;
         transport and API errors from the `openai` SDK pass through.
         """
-        try:
-            completion, record = await self.call(
-                purpose, messages, response_format=output
-            )
-        except ValidationError:
-            raise ModelError(purpose, "output does not match the schema") from None
+        completion, record = await self.call(
+            purpose,
+            messages,
+            invalid="output does not match the schema",
+            response_format=output,
+        )
         message = completion.choices[0].message
         if message.refusal:
-            raise ModelError(purpose, "the model refused")
+            raise ModelError(purpose, "the model refused", record)
         if message.parsed is None:
-            raise ModelError(purpose, "the model returned no content")
+            raise ModelError(purpose, "the model returned no content", record)
         return message.parsed, record
 
     async def tools(
@@ -95,35 +99,33 @@ class ModelClient:
         Returns the assistant message (text and/or parsed tool calls). `ModelError` when tool
         arguments do not match their schema.
         """
-        try:
-            completion, record = await self.call(purpose, messages, tools=tools)
-        except ValidationError:
-            raise ModelError(
-                purpose, "tool arguments do not match the schema"
-            ) from None
+        completion, record = await self.call(
+            purpose,
+            messages,
+            invalid="tool arguments do not match the schema",
+            tools=tools,
+        )
         return completion.choices[0].message, record
 
     async def call(
-        self, purpose: str, messages: Messages, **options: Any
+        self, purpose: str, messages: Messages, invalid: str, **options: Any
     ) -> tuple[ParsedChatCompletion[Any], CallRecord]:
-        """Send one request through the SDK and build its `CallRecord` (id from the proxy's header)."""
+        """Send one request through the SDK and build its `CallRecord` (id from the proxy's header).
+
+        A reply that does not parse into the requested types raises `ModelError(invalid)` that
+        carries the record: the call was paid for and must still be stored.
+        """
         started = time.perf_counter()
         raw = await self.client.chat.completions.with_raw_response.parse(
             model=self.model, messages=messages, **options
         )
         latency_ms = round((time.perf_counter() - started) * 1000)
-        completion = raw.parse()
-        usage = completion.usage
-        record = CallRecord(
-            call_id=raw.headers.get(CALL_ID_HEADER, ""),
-            purpose=purpose,
-            model=self.model,
-            request=json.loads(raw.http_response.request.content),
-            response=raw.http_response.json(),
-            prompt_tokens=usage.prompt_tokens if usage else 0,
-            completion_tokens=usage.completion_tokens if usage else 0,
-            latency_ms=latency_ms,
-        )
+        try:
+            completion = raw.parse()
+        except ValidationError:
+            record = self.record_of(purpose, raw, None, latency_ms)
+            raise ModelError(purpose, invalid, record) from None
+        record = self.record_of(purpose, raw, completion.usage, latency_ms)
         with log_context(call_id=record.call_id):
             logger.info(
                 "model %s model=%s tokens=%d/%d in %dms",
@@ -134,3 +136,25 @@ class ModelClient:
                 latency_ms,
             )
         return completion, record
+
+    def record_of(
+        self, purpose: str, raw: Any, usage: Any, latency_ms: int
+    ) -> CallRecord:
+        """The `CallRecord` of a raw response; without parsed usage the raw body's own counts are used."""
+        body = raw.http_response.json()
+        if usage is not None:
+            prompt, completion_tokens = usage.prompt_tokens, usage.completion_tokens
+        else:
+            raw_usage = body.get("usage") or {}
+            prompt = raw_usage.get("prompt_tokens", 0)
+            completion_tokens = raw_usage.get("completion_tokens", 0)
+        return CallRecord(
+            call_id=raw.headers.get(CALL_ID_HEADER, ""),
+            purpose=purpose,
+            model=self.model,
+            request=json.loads(raw.http_response.request.content),
+            response=body,
+            prompt_tokens=prompt,
+            completion_tokens=completion_tokens,
+            latency_ms=latency_ms,
+        )

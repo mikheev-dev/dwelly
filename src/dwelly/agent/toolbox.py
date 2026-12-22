@@ -1,7 +1,7 @@
 """The case agent's tools: `Toolbox`, bound to one case and one run.
 
 The model chooses the steps; the tools enforce the agency's hard rules in code (`guards`) and
-every refusal comes back to the model as text. The tool loop (`CaseAgent`) is a later phase and
+every refusal comes back to the model as text. The tool loop (`CaseAgent`, `agent/loop.py`)
 uses `Toolbox.schemas()` for the model call and `Toolbox.dispatch()` for each tool call. The
 schemas need no instance, so the next-action eval can show them to a model without executing.
 Sending is safe against a crash (D20): `send_started` is written before the POST, `sent` or
@@ -49,6 +49,9 @@ class Toolbox:
 
     # tools with an outside effect (D11): the loop checks for news before running them
     EFFECT_TOOLS = frozenset({"send_email"})
+    # tools that end the run; they change the case's status, so they are gated like a send
+    TERMINAL_TOOLS = frozenset({"wait_for", "hand_over", "close"})
+    GATED_TOOLS = EFFECT_TOOLS | TERMINAL_TOOLS
 
     def __init__(
         self,
@@ -188,34 +191,46 @@ class Toolbox:
     # --- send_email -----------------------------------------------------------------------------
 
     async def send_email(self, args: SendEmail) -> ToolResult:
-        """Check the guards, write `send_started`, POST, then `sent` (D20) and link the message."""
+        """Check the guards, then `deliver` the model's email."""
         refusal = await self.send_refusal(args)
         if refusal is not None:
             return self.refuse("send_email", refusal)
+        return await self.deliver(args.to, args.text, args.in_reply_to, args.subject)
+
+    async def deliver(
+        self,
+        to: str,
+        text: str,
+        in_reply_to: str | None = None,
+        subject: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> ToolResult:
+        """Write `send_started`, POST, then `sent` (D20) and link the message. No guards here.
+
+        `send_email` calls it after the guards. The system calls it directly for text no model
+        wrote (staff text, the emergency acknowledgement); `extra` records why in `send_started`.
+        It still counts against the run's send budget.
+        """
         try:
             request = SendMessage(
-                to=[args.to],
-                text=args.text,
-                subject=args.subject,
-                in_reply_to=args.in_reply_to,
+                to=[to], text=text, subject=subject, in_reply_to=in_reply_to
             )
         except ValidationError:
             return self.refuse(
                 "send_email",
-                f"Refused: {args.to!r} is not a valid email address, or the text is empty or too long.",
+                f"Refused: {to!r} is not a valid email address, or the text is empty or too long.",
             )
-        thread_id = (
-            await self.store.thread_of(args.in_reply_to) if args.in_reply_to else None
-        )
-        contact = await self.contact_for(args.to)
+        thread_id = await self.store.thread_of(in_reply_to) if in_reply_to else None
+        contact = await self.contact_for(to)
         send_seq = await self.store.begin_send(
             self.case_id,
-            args.to,
+            to,
             thread_id,
-            args.subject,
-            args.text,
+            subject,
+            text,
             role=contact.role if contact else None,
             name=contact.name if contact else None,
+            extra=extra,
         )
         try:
             message = await self.api.send(request)
@@ -223,16 +238,14 @@ class Toolbox:
             return await self.send_error(send_seq, error)
         self.sent += 1
         party = Party(
-            args.to,
+            to,
             contact.role if contact else None,
             contact.name if contact else None,
         )
         await self.store.record_sent(self.case_id, message, party, send_seq)
-        logger.info(
-            "toolbox: sent %s to %s in %s", message.id, args.to, message.thread_id
-        )
+        logger.info("toolbox: sent %s to %s in %s", message.id, to, message.thread_id)
         return ToolResult(
-            f"Sent message {message.id} to {args.to} in thread {message.thread_id}."
+            f"Sent message {message.id} to {to} in thread {message.thread_id}."
         )
 
     async def send_error(self, send_seq: int, error: ApiError) -> ToolResult:
@@ -385,13 +398,19 @@ class Toolbox:
 
     async def wait_for(self, args: WaitFor) -> ToolResult:
         waiting = f"{args.party}: {args.what}"
-        done = await self.store.end_run(
-            self.case_id, "waiting", args.summary, waiting, "wait", waiting
+        done = await self.store.set_outcome(
+            self.case_id,
+            "waiting",
+            args.summary,
+            waiting,
+            "wait",
+            waiting,
+            waiting_party=args.party,
         )
         return self.ended(done, f"Waiting for {waiting}.")
 
     async def hand_over(self, args: HandOver) -> ToolResult:
-        done = await self.store.end_run(
+        done = await self.store.set_outcome(
             self.case_id,
             "needs_operator",
             args.summary,
@@ -403,7 +422,7 @@ class Toolbox:
         return self.ended(done, "Handed over to the operator.")
 
     async def close(self, args: Close) -> ToolResult:
-        done = await self.store.end_run(
+        done = await self.store.set_outcome(
             self.case_id, "closed", args.summary, None, "close", args.summary
         )
         return self.ended(done, "Case closed.")

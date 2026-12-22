@@ -213,12 +213,34 @@ class CabinetQueries:
 
     # --- decisions: each is one transaction ------------------------------------------------------
 
+    async def send_targets(self, case_id: int) -> tuple[list[str], str | None]:
+        """Who "send this text" may go to: the case's parties, and the default (the first email's author)."""
+        async with self.connect() as connection:
+            parties = await connection.fetch(
+                "SELECT email FROM case_parties WHERE case_id = $1 ORDER BY email",
+                case_id,
+            )
+            first = await connection.fetchval(
+                "SELECT m.body->'from'->>'email' FROM case_messages cm "
+                "JOIN messages m ON m.id = cm.message_id "
+                "WHERE cm.case_id = $1 AND m.direction = 'inbound' "
+                "ORDER BY m.date, m.id LIMIT 1",
+                case_id,
+            )
+        return [row["email"] for row in parties], first
+
     async def decide(
-        self, case_id: int, kind: str, text: str = "", amount: float | None = None
+        self,
+        case_id: int,
+        kind: str,
+        text: str = "",
+        amount: float | None = None,
+        to: str | None = None,
     ) -> None:
         """Record an `operator_decision`; a case that needed a person goes back to `open`.
 
         `approve` may carry an `amount`; without it the agent approves the current quote.
+        `send_text` carries `to`, which must be one of the case's parties.
         """
         if kind not in DECISION_KINDS:
             raise ValueError(f"unknown decision kind {kind!r}")
@@ -229,6 +251,8 @@ class CabinetQueries:
             data["amount"] = amount
         async with self.connect() as connection, connection.transaction():
             status = await self.lock_case(connection, case_id)
+            if kind == "send_text":
+                data["to"] = await self.party_address(connection, case_id, to)
             if status in ("manual", "closed"):
                 hint = " (return it to the agent first)" if status == "manual" else ""
                 raise ValueError(f"case {case_id} is {status}{hint}")
@@ -296,6 +320,19 @@ class CabinetQueries:
             )
 
     # --- helpers inside a decision's transaction ---------------------------------------------
+
+    async def party_address(
+        self, connection: asyncpg.Connection, case_id: int, address: str | None
+    ) -> str:
+        """The stored spelling of `address` if it is a party of the case, else `ValueError`."""
+        found = await connection.fetchval(
+            "SELECT email FROM case_parties WHERE case_id = $1 AND lower(email) = lower($2)",
+            case_id,
+            address or "",
+        )
+        if found is None:
+            raise ValueError("send_text needs a recipient who is a party of the case")
+        return found
 
     async def lock_case(self, connection: asyncpg.Connection, case_id: int) -> str:
         """Lock the case row and return its status; `LookupError` if it does not exist."""

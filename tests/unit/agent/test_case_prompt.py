@@ -188,3 +188,49 @@ def test_text_outside_the_email_tags_is_one_line_and_defanged() -> None:
     assert user.count("</email>") == 1
     header = user.split("Emails, oldest first")[0]
     assert "\n\n" not in header.split("Summary")[0]
+
+
+# --- phase 5b: carried-out staff decisions, news during a run, silence ----------------------------
+
+
+def test_a_staff_decision_the_system_carried_out_is_marked_done() -> None:
+    events = [
+        StoredEvent(5, 7, "operator_decision", "Call is booked", {"kind": "send_text"}),
+        StoredEvent(6, 7, "send_started", "Sending", {"decision_seq": 5}),
+        StoredEvent(
+            8, 7, "operator_decision", "Chase Keyline", {"kind": "instruction"}
+        ),
+    ]
+    _, user = render([], events)
+    assert "[send_text] Call is booked (already carried out by the system)" in user
+    assert "[instruction] Chase Keyline\n" in user or user.rstrip().endswith(
+        "Chase Keyline"
+    )
+    assert "Chase Keyline (already" not in user
+
+
+def test_a_deadline_passed_event_is_shown_in_the_history() -> None:
+    event = StoredEvent(
+        9, 7, "deadline_passed", "No answer from peter@x.example since 2026-04-13", {}
+    )
+    _, user = render([], [event])
+    assert "- deadline_passed: No answer from peter@x.example since 2026-04-13" in user
+
+
+def test_news_shows_new_emails_and_staff_instructions_outside_the_tags() -> None:
+    prompt = CasePrompt(
+        CASE,
+        [mail("m9", 30, sender="peter@lindqvist.example", text="All right, approved.")],
+        [
+            StoredEvent(
+                12, 7, "operator_decision", "Tell her tomorrow", {"kind": "instruction"}
+            ),
+            StoredEvent(13, 7, "deadline_passed", "No answer from keyline", {}),
+        ],
+    )
+    text = prompt.news()
+    assert text.startswith("New since your last step")
+    assert '<email id="m9"' in text and "All right, approved." in text
+    assert "Staff instructions" in text and "Tell her tomorrow" in text
+    assert "deadline_passed: No answer from keyline" in text
+    assert text.index("Staff instructions") > text.index("</email>")

@@ -1,5 +1,6 @@
 """Test doubles for the agent's collaborators."""
 
+import inspect
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +24,9 @@ class FakeModelClient:
     """Same methods as `ModelClient`; answers from a script keyed by purpose.
 
     Scripted replies are model instances (for `json`) or `ParsedChatCompletionMessage`
-    (for `tools`); an exception instance is raised. Every ask is recorded.
+    (for `tools`); an exception instance is raised; a callable (sync or async) is called with
+    the messages and returns the reply, so a multi-step run can depend on the prompt or play
+    a side effect during the call. Every ask is recorded.
     """
 
     model = "fake"
@@ -36,15 +39,15 @@ class FakeModelClient:
         self, purpose: str, output: type[T], messages: Messages
     ) -> tuple[T, CallRecord]:
         self.calls.append(FakeCall(purpose, messages, output=output))
-        return self.next_reply(purpose), self.record(purpose, messages)
+        return await self.next_reply(purpose, messages), self.record(purpose, messages)
 
     async def tools(
         self, purpose: str, messages: Messages, tools: list[Any]
     ) -> tuple[ParsedChatCompletionMessage[Any], CallRecord]:
         self.calls.append(FakeCall(purpose, messages, tools=tools))
-        return self.next_reply(purpose), self.record(purpose, messages)
+        return await self.next_reply(purpose, messages), self.record(purpose, messages)
 
-    def next_reply(self, purpose: str) -> Any:
+    async def next_reply(self, purpose: str, messages: Messages) -> Any:
         """Pop the next scripted reply; `LookupError` when the script is empty, else raise a scripted error."""
         replies = self.script.get(purpose)
         if not replies:
@@ -52,6 +55,10 @@ class FakeModelClient:
         reply = replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
+        if callable(reply):
+            reply = reply(messages)
+            if inspect.isawaitable(reply):
+                reply = await reply
         return reply
 
     def record(self, purpose: str, messages: Messages) -> CallRecord:

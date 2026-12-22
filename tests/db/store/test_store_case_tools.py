@@ -164,7 +164,7 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await lock_case(store)
 
-        assert await store.end_run(
+        assert await store.set_outcome(
             case_id, "waiting", "Asked Peter", waiting_for="peter: approval of 240"
         )
         case = await store.case(case_id)
@@ -175,7 +175,7 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
             "peter: approval of 240",
         )
 
-        assert await store.end_run(
+        assert await store.set_outcome(
             case_id,
             "needs_operator",
             "Bank change asked",
@@ -189,7 +189,7 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
         handover = [e for e in await store.case_events(case_id) if e.kind == "handover"]
         assert handover[0].data["question"] == "Refuse?"
 
-        assert await store.end_run(case_id, "closed", "Done")
+        assert await store.set_outcome(case_id, "closed", "Done")
         case = await store.case(case_id)
         assert case is not None
         assert (case.status, case.waiting_for) == ("closed", None)
@@ -204,7 +204,7 @@ async def test_ending_a_run_does_not_override_an_operator_takeover(
             await connection.execute(
                 "UPDATE cases SET status = 'manual' WHERE id = $1", case_id
             )
-        assert not await store.end_run(case_id, "closed", "Done")
+        assert not await store.set_outcome(case_id, "closed", "Done")
         case = await store.case(case_id)
         assert case is not None and case.status == "manual" and case.summary != "Done"
 

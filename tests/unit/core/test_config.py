@@ -12,6 +12,7 @@ ENV_NAMES = (
     "API_KEY",
     "DATABASE_URL",
     "TRIAGE_MODEL",
+    "CASE_MODEL",
     "DWELLY_STATE_DIR",
     "LOG_LEVEL",
     "MOCK_HOST",
@@ -217,3 +218,18 @@ def test_triage_model_is_read_from_triage_model(env: pytest.MonkeyPatch) -> None
         TRIAGE_MODEL="anthropic/claude-sonnet-5.5",
     )
     assert Settings.load().triage_model == "anthropic/claude-sonnet-5.5"
+
+
+def test_case_model_defaults_to_sonnet_and_is_read_from_case_model(
+    env: pytest.MonkeyPatch,
+) -> None:
+    set_env(env, BASE_URL="http://x", API_KEY="k", DATABASE_URL=DB_URL)
+    assert Settings.load().case_model == "anthropic/claude-sonnet-5.5"
+    set_env(
+        env,
+        BASE_URL="http://x",
+        API_KEY="k",
+        DATABASE_URL=DB_URL,
+        CASE_MODEL="anthropic/claude-haiku-5.5",
+    )
+    assert Settings.load().case_model == "anthropic/claude-haiku-5.5"

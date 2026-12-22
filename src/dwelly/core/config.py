@@ -87,6 +87,10 @@ class Settings(EnvSettings):
     triage_model: Annotated[str, Field(min_length=1, description="a model id")] = (
         "anthropic/claude-haiku-5.5"
     )
+    # The model for `CaseAgent` (tools, long prompts); chosen on the agent eval (phase 5c).
+    case_model: Annotated[str, Field(min_length=1, description="a model id")] = (
+        "anthropic/claude-sonnet-5.5"
+    )
     state_dir: StateDir = Path(".state")
     log_level: LogLevel = "INFO"
 

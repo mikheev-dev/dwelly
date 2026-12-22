@@ -67,6 +67,7 @@ def open_case(case_id: int) -> None:
     st.session_state["decision_text"] = (
         ""  # text typed for another case must not carry over
     )
+    st.session_state.pop("send_to", None)  # another case has other parties
     st.session_state.pop("notice", None)
     st.session_state["show_calls"] = False
 
@@ -208,7 +209,8 @@ def case_body(case_id: int) -> None:
 def decide(case_id: int, kind: str) -> None:
     """Button callback: write the decision with the typed text."""
     text = st.session_state.get("decision_text", "")
-    if act(queries().decide(case_id, kind, text), f"Recorded: {kind}"):
+    to = st.session_state.get("send_to") if kind == "send_text" else None
+    if act(queries().decide(case_id, kind, text, to=to), f"Recorded: {kind}"):
         st.session_state["decision_text"] = ""
 
 
@@ -256,6 +258,14 @@ def decision_panel(case_id: int) -> None:
             )
             right.button("Close", key="close", on_click=close_manual, args=(case_id,))
         else:
+            targets, default = run(queries().send_targets(case_id))
+            if targets:
+                st.selectbox(
+                    'Send the text to (only for "Reply to the person")',
+                    targets,
+                    index=targets.index(default) if default in targets else 0,
+                    key="send_to",
+                )
             labels = [
                 ("approve", "Approve"),
                 ("decline", "Decline"),

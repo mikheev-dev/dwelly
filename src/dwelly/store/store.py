@@ -1,14 +1,14 @@
 """The agent's memory: Postgres through an `asyncpg` pool (tables in `schema.sql`).
 
 Methods are short transactions. Rows come back as small dataclasses or wire models.
-`MailboxSync` writes mail; the dispatcher (later) claims cases through it.
+`MailboxSync` writes mail; the `Dispatcher` claims cases through it and `CaseAgent` reads and writes them.
 """
 
 import asyncio
 import hashlib
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib import resources
 from typing import Any, Self
 
@@ -16,7 +16,7 @@ import asyncpg
 
 from dwelly.mail.wire import Message, parse_time
 from dwelly.model.client import CallRecord
-from dwelly.policy import Mail, Urgency, case_deadline, more_urgent
+from dwelly.policy import CHASE_AFTER, Mail, Urgency, case_deadline, more_urgent
 from dwelly.store.records import (
     CaseAction,
     CaseMail,
@@ -38,7 +38,8 @@ POLLED_KEY = (
 )
 # Events of these kinds make a case need a run (linked email, operator decision; the cabinet
 # writes `operator_decision`).
-RUN_EVENT_KINDS = ["email", "decision", "operator_decision"]
+# `no_reply` is written by the dispatcher when an awaited party stays silent (D21).
+RUN_EVENT_KINDS = ["email", "decision", "operator_decision", "no_reply"]
 # Case urgency, most urgent first: the claim order. Defined by `policy.Urgency`; `schema.sql`
 # has the same list in a CHECK, and a test keeps them equal.
 URGENCIES = tuple(urgency.value for urgency in Urgency)
@@ -48,6 +49,9 @@ SCHEMA_LOCK_KEY = 7_203_001
 RECENTLY_CLOSED = "1 day"
 # Statuses the agent works on; `manual`, `needs_operator` and `closed` are not its cases.
 RUNNABLE_STATUSES = ["open", "waiting"]
+# The emergency acknowledgement is tried this many times (rejected sends), then given up.
+MAX_ACK_ATTEMPTS = 3
+ACK_PURPOSE = "emergency_ack"
 
 
 def text_hash(text: str) -> str:
@@ -283,8 +287,12 @@ class Store:
             sim_time,
         )
 
-    async def claim_case(self, run_id: str) -> CaseRun | None:
+    async def claim_case(
+        self, run_id: str, urgent_only: bool = False
+    ) -> CaseRun | None:
         """Claim the most urgent free case that needs a run (run-events newer than `handled_upto`).
+
+        `urgent_only` skips routine cases (the dispatcher keeps one slot for urgent work).
 
         One short transaction, no lock held afterwards: `claimed_by` keeps others away.
         There is no timeout; whoever starts runs releases the claim (`finish_case`,
@@ -302,6 +310,8 @@ class Store:
                 ) e
                 WHERE c.status = ANY($2) AND e.last_seq > c.handled_upto
                   AND c.claimed_by IS NULL
+                  AND (NOT $5 OR c.urgency <> 'routine')
+                  AND (c.retry_after IS NULL OR c.retry_after <= now())
                 ORDER BY array_position($4::text[], c.urgency), c.deadline NULLS LAST, c.id
                 LIMIT 1
                 FOR UPDATE OF c SKIP LOCKED
@@ -314,18 +324,20 @@ class Store:
             RUNNABLE_STATUSES,
             run_id,
             list(URGENCIES),
+            urgent_only,
         )
         return None if row is None else CaseRun(**dict(row))
 
     async def finish_case(self, case_id: int, run_id: str, seen_upto: int) -> bool:
         """End a run: `handled_upto` moves to `seen_upto` and the claim is cleared.
 
-        Does nothing (returns False) unless `run_id` holds the claim. `handled_upto` never
-        goes back. Events added during the run have a higher `seq`, so the case needs a run again.
+        Also clears the failure count: a finished run is a success. Does nothing (returns False)
+        unless `run_id` holds the claim. `handled_upto` never goes back. Events added during the run have a higher `seq`, so the case needs a run again.
         """
         result = await self.pool.execute(
             "UPDATE cases SET handled_upto = greatest(handled_upto, $3), "
-            "claimed_by = NULL, updated_at = now() WHERE id = $1 AND claimed_by = $2",
+            "claimed_by = NULL, run_failures = 0, retry_after = NULL, updated_at = now() "
+            "WHERE id = $1 AND claimed_by = $2",
             case_id,
             run_id,
             seen_upto,
@@ -348,6 +360,139 @@ class Store:
             "UPDATE cases SET claimed_by = NULL WHERE claimed_by IS NOT NULL"
         )
         return int(result.rsplit(" ", 1)[1])
+
+    async def seen_upto_locked(self, case_id: int) -> int:
+        """The newest run-event the case has, read under the case row lock.
+
+        An operator decision commits under the same lock, so one in flight is either waited for
+        (and seen) or gets a higher `seq` than the number returned: it cannot fall below
+        `handled_upto` unseen. `LookupError` for an unknown case.
+        """
+        async with self.pool.acquire() as connection, connection.transaction():
+            found = await connection.fetchval(
+                "SELECT id FROM cases WHERE id = $1 FOR UPDATE", case_id
+            )
+            if found is None:
+                raise LookupError(f"case {case_id} does not exist")
+            return await connection.fetchval(
+                "SELECT coalesce(max(seq), 0) FROM events "
+                "WHERE case_id = $1 AND kind = ANY($2)",
+                case_id,
+                RUN_EVENT_KINDS,
+            )
+
+    async def run_events_after(self, case_id: int, seq: int) -> list[StoredEvent]:
+        """The case's run-events newer than `seq`, oldest first (what a running agent has not seen)."""
+        rows = await self.pool.fetch(
+            "SELECT seq, case_id, kind, text, data FROM events "
+            "WHERE case_id = $1 AND seq > $2 AND kind = ANY($3) ORDER BY seq",
+            case_id,
+            seq,
+            RUN_EVENT_KINDS,
+        )
+        return [StoredEvent(**dict(row)) for row in rows]
+
+    async def case_status(self, case_id: int) -> str | None:
+        """The case's status, or None for an unknown case."""
+        return await self.pool.fetchval(
+            "SELECT status FROM cases WHERE id = $1", case_id
+        )
+
+    async def untriaged_from(self, emails: list[str]) -> int:
+        """How many stored inbound emails from these addresses wait for triage (case-insensitive)."""
+        return await self.pool.fetchval(
+            "SELECT count(*) FROM messages WHERE direction = 'inbound' "
+            "AND triaged_at IS NULL AND lower(body->'from'->>'email') = ANY($1)",
+            [email.lower() for email in emails],
+        )
+
+    async def write_no_reply(self, now: datetime) -> list[int]:
+        """Silence (D21): one `no_reply` event for each waiting case whose awaited party stayed silent.
+
+        `waiting_party` / `waiting_since` come from `wait_for`. Due when no email from the party
+        arrived after `waiting_since` and `CHASE_AFTER[urgency]` hours have passed since the later
+        of `waiting_since` and the last `no_reply` of this wait (so one event per interval).
+        Cases a person or a run has are skipped. `now` is simulated time. Returns the case ids.
+        """
+        written: list[int] = []
+        async with self.pool.acquire() as connection, connection.transaction():
+            rows = await connection.fetch(
+                "SELECT id, urgency, waiting_party, waiting_since FROM cases "
+                "WHERE status = 'waiting' AND claimed_by IS NULL AND waiting_party IS NOT NULL "
+                "AND waiting_since IS NOT NULL ORDER BY id FOR UPDATE"
+            )
+            for row in rows:
+                since, party = row["waiting_since"], row["waiting_party"]
+                answered = await connection.fetchval(
+                    "SELECT 1 FROM messages WHERE direction = 'inbound' AND date > $1 "
+                    "AND lower(body->'from'->>'email') = lower($2) LIMIT 1",
+                    since,
+                    party,
+                )
+                if answered:
+                    continue
+                last = await connection.fetchval(
+                    "SELECT max((data->>'at')::timestamptz) FROM events "
+                    "WHERE case_id = $1 AND kind = 'no_reply' AND data->>'since' = $2",
+                    row["id"],
+                    since.isoformat(),
+                )
+                chase = timedelta(hours=CHASE_AFTER[Urgency(row["urgency"])])
+                if now < (last or since) + chase:
+                    continue
+                await connection.execute(
+                    "INSERT INTO events (case_id, kind, text, data, sim_time) "
+                    "VALUES ($1, 'no_reply', $2, $3, $4)",
+                    row["id"],
+                    f"No reply from {party} since {since.isoformat()}",
+                    {"since": since.isoformat(), "at": now.isoformat(), "party": party},
+                    now,
+                )
+                written.append(row["id"])
+        return written
+
+    async def count_run_failure(self, case_id: int) -> int:
+        """Count one failed run of the case; returns the failures in a row (reset by `finish_case`)."""
+        return await self.pool.fetchval(
+            "UPDATE cases SET run_failures = run_failures + 1 WHERE id = $1 "
+            "RETURNING run_failures",
+            case_id,
+        )
+
+    async def delay_retry(self, case_id: int, seconds: float) -> None:
+        """Do not claim the case again for this many real seconds (backoff after a failed run)."""
+        await self.pool.execute(
+            "UPDATE cases SET retry_after = now() + make_interval(secs => $2) WHERE id = $1",
+            case_id,
+            seconds,
+        )
+
+    async def emergency_cases_to_ack(self) -> list[int]:
+        """Emergency cases whose acknowledgement is not sent yet (and not given up on), oldest first.
+
+        An acknowledgement is a `send_started` event with `data.purpose == "emergency_ack"`.
+        Done: one of them has a `sent` event. Given up: `MAX_ACK_ATTEMPTS` of them were rejected
+        (`send_failed`). One still unresolved is listed: its send may need `reconcile_sends`.
+        """
+        rows = await self.pool.fetch(
+            """
+            SELECT c.id FROM cases c
+            WHERE c.urgency = 'emergency' AND c.status <> 'closed'
+              AND NOT EXISTS (
+                  SELECT 1 FROM events s JOIN events d ON d.case_id = s.case_id
+                      AND d.kind = 'sent' AND (d.data->>'send_seq')::bigint = s.seq
+                  WHERE s.case_id = c.id AND s.kind = 'send_started'
+                    AND s.data->>'purpose' = $1)
+              AND (SELECT count(*) FROM events s JOIN events f ON f.case_id = s.case_id
+                       AND f.kind = 'send_failed' AND (f.data->>'send_seq')::bigint = s.seq
+                   WHERE s.case_id = c.id AND s.kind = 'send_started'
+                     AND s.data->>'purpose' = $1) < $2
+            ORDER BY c.id
+            """,
+            ACK_PURPOSE,
+            MAX_ACK_ATTEMPTS,
+        )
+        return [row["id"] for row in rows]
 
     # --- the case agent's tools ----------------------------------------------------------------
 
@@ -459,10 +604,12 @@ class Store:
         text: str,
         role: str | None = None,
         name: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> int:
         """Write `send_started` BEFORE the POST (D20); returns its seq. Keeps a hash of the text.
 
         `role` and `name` of the recipient are kept so a reconciled send adds a complete party.
+        `extra` is kept in the event data too (why the system sent it: `purpose`, `decision_seq`).
         """
         sim_time = await self.sim_now()
         return await self.add_event(
@@ -470,6 +617,7 @@ class Store:
             "send_started",
             f"Sending to {to}: {subject or '(reply)'}",
             {
+                **(extra or {}),
                 "to": to,
                 "role": role,
                 "name": name,
@@ -632,7 +780,7 @@ class Store:
                     found.append(StoredApproval(e.seq, None, "operator", float(amount)))
         return found
 
-    async def end_run(
+    async def set_outcome(
         self,
         case_id: int,
         status: str,
@@ -641,20 +789,28 @@ class Store:
         event_kind: str | None = None,
         text: str = "",
         data: dict[str, Any] | None = None,
+        waiting_party: str | None = None,
     ) -> bool:
         """The agent's terminal step: set the case status, `summary` and `waiting_for`.
 
-        Adds an event of `event_kind` when given (never a run-event kind). Returns False and
-        changes nothing when the operator has taken the case (`manual`).
+        `waiting_party` (who `wait_for` waits on) starts the silence clock (D21) at the newest
+        message date. Adds an event of `event_kind` when given (never a run-event kind), and
+        clears the failure count. Returns False and changes nothing when the operator has taken
+        the case (`manual`). A run's own tools check that the case is still open/waiting before
+        they call this (`Freshness.before_effect`).
         """
         async with self.pool.acquire() as connection, connection.transaction():
             updated = await connection.fetchval(
                 "UPDATE cases SET status = $2, summary = $3, waiting_for = $4, "
-                "updated_at = now() WHERE id = $1 AND status <> 'manual' RETURNING id",
+                "waiting_party = $5::text, run_failures = 0, retry_after = NULL, "
+                "waiting_since = CASE WHEN $5::text IS NULL THEN NULL "
+                "ELSE (SELECT max(date) FROM messages) END, updated_at = now() "
+                "WHERE id = $1 AND status <> 'manual' RETURNING id",
                 case_id,
                 status,
                 summary,
                 waiting_for,
+                waiting_party,
             )
             if updated is None:
                 return False
@@ -844,7 +1000,9 @@ class Store:
         status = "open" if reopened else row["status"]
         await connection.execute(
             "UPDATE cases SET urgency = $2, status = $3, updated_at = now(), "
-            "waiting_for = CASE WHEN $4 THEN NULL ELSE waiting_for END WHERE id = $1",
+            "waiting_for = CASE WHEN $4 THEN NULL ELSE waiting_for END, "
+            "waiting_party = CASE WHEN $4 THEN NULL ELSE waiting_party END, "
+            "waiting_since = CASE WHEN $4 THEN NULL ELSE waiting_since END WHERE id = $1",
             case_id,
             more_urgent(row["urgency"], urgency).value,
             status,
@@ -899,13 +1057,20 @@ class Store:
     # --- model calls ---------------------------------------------------------------------------
 
     async def record_model_call(
-        self, record: CallRecord, case_id: int | None = None, error: str | None = None
+        self,
+        record: CallRecord,
+        case_id: int | None = None,
+        error: str | None = None,
+        run_id: str | None = None,
     ) -> None:
-        """Store one model call in full; `error` is set for a call that failed after the model answered."""
+        """Store one model call in full; `error` is set for a call that failed after the model answered.
+
+        `run_id` is the case agent run the call belongs to (None for triage).
+        """
         await self.pool.execute(
             "INSERT INTO model_calls (call_id, purpose, model, case_id, request, response, "
-            "prompt_tokens, completion_tokens, latency_ms, error) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "prompt_tokens, completion_tokens, latency_ms, error, run_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             record.call_id,
             record.purpose,
             record.model,
@@ -916,6 +1081,7 @@ class Store:
             record.completion_tokens,
             record.latency_ms,
             error,
+            run_id,
         )
 
     async def model_calls(self) -> list[StoredCall]:
@@ -935,6 +1101,7 @@ class Store:
                 ),
                 case_id=row["case_id"],
                 error=row["error"],
+                run_id=row["run_id"],
             )
             for row in rows
         ]

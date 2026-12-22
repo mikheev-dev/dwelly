@@ -40,7 +40,6 @@ async def last_event(store: Store, case_id: int, kind: str):
     ("kind", "text", "amount"),
     [
         ("instruction", "Tell her we are on it", None),
-        ("send_text", "Hello Aisha", None),
         ("approve", "agreed by phone", 290.0),
         ("approve", "", None),
         ("decline", "too expensive", None),
@@ -69,6 +68,61 @@ async def test_decision_writes_the_contract(
         claimed = await store.claim_case("run_1")
         assert claimed is not None
         assert claimed.id == case_id
+
+
+AISHA = "aisha@example.com"
+
+
+async def add_party(store: Store, case_id: int, email: str = AISHA) -> None:
+    await store.pool.execute(
+        "INSERT INTO case_parties (case_id, email, role) VALUES ($1, $2, 'tenant')",
+        case_id,
+        email,
+    )
+
+
+@pytest.mark.db
+async def test_send_text_carries_the_recipient_picked_from_the_parties(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)
+        await add_party(store, case_id)
+        await CabinetQueries(db.url, db.schema).decide(
+            case_id, "send_text", "Hello Aisha", to=AISHA.upper()
+        )
+        event = await last_event(store, case_id, "operator_decision")
+        assert event.data == {"kind": "send_text", "to": AISHA}
+        assert (await case_row(store, case_id))["status"] == "open"
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("to", [None, "", "stranger@example.com"])
+async def test_send_text_needs_a_recipient_who_is_a_party(
+    db: DbSchema, to: str | None
+) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)
+        await add_party(store, case_id)
+        with pytest.raises(ValueError, match="party"):
+            await CabinetQueries(db.url, db.schema).decide(
+                case_id, "send_text", "Hello", to=to
+            )
+        assert await store.case_events(case_id) == []
+        assert (await case_row(store, case_id))["status"] == "needs_operator"
+
+
+@pytest.mark.db
+async def test_send_targets_are_the_parties_with_the_first_writer_as_default(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        case_id = await seed_case(store)  # msg_1 from aisha, linked
+        await add_party(store, case_id, "peter@lindqvist.example")
+        await add_party(store, case_id)
+        targets, default = await CabinetQueries(db.url, db.schema).send_targets(case_id)
+        assert targets == [AISHA, "peter@lindqvist.example"]
+        assert default == AISHA
 
 
 @pytest.mark.db

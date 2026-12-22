@@ -1,8 +1,9 @@
 """Dwelly: an AI agent that runs a lettings agency's mailbox over an HTTP API.
 
 Flow: `sync` polls the mailbox and writes new mail to Postgres (`store`); `triage` links each
-inbound email to a case (or opens one) and hands emergencies to the operator; a later phase adds
-a dispatcher that runs one case agent per case that needs work (its tools exist: `agent.toolbox.Toolbox`).
+inbound email to a case (or opens one) and hands emergencies to the operator; the `Dispatcher` runs one
+`CaseAgent` per case that needs work (a bounded tool loop over `agent.toolbox.Toolbox`), acknowledges
+emergencies and notices silence.
 The mock server (`dwelly.mock`) is a separate entry point that stands in for the API.
 
 Module map:
@@ -16,12 +17,15 @@ Module map:
 - `triage/`: `models` (`Issue`, `TriageOutput`), `prompt` (`TriagePrompt`, hints, impersonation check),
   `decider` (`TriageDecision`, `Decider`: the pure rules), `classifier` (`TriageClassifier`: model call, no
   database), `worker` (`Triage`, `TriageTiming`: the worker over the untriaged mail)
-- `agent/`: `tools` (tool argument models, `ToolResult`), `toolbox` (`Toolbox`, the case agent's tools; the tool
-  loop comes with phase 5b), `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`,
-  `strip_quoted`)
+- `agent/`: `tools` (tool argument models, `ToolResult`), `toolbox` (`Toolbox`, the case agent's tools),
+  `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`, `strip_quoted`),
+  `loop` (`CaseAgent`: one run as named steps, diagram in its docstring), `run_state` (`RunState`,
+  `RunResult`), `freshness` (`Freshness`: news and the gate before a send or a terminal tool), `staff`
+  (`StaffActions`: operator `send_text` / `close` done by code), `dispatcher` (`Dispatcher`: slots,
+  claims, failure backoff, emergency acknowledgement, silence)
 - `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
-- `service`: wires settings, store, API client, sync and triage; handles shutdown signals
+- `service`: wires settings, store, API client, sync, triage and the dispatcher; handles shutdown signals
 - `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
 - `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`)
 """

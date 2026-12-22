@@ -431,6 +431,8 @@ async def test_model_client_json_failure_is_a_model_error(
             await client.json("math", Answer, MESSAGES)
     assert "math" in str(caught.value)
     assert "four" not in str(caught.value) and "not json" not in str(caught.value)
+    record = caught.value.record  # the call is kept even when its output is unusable
+    assert record is not None and record.purpose == "math" and record.call_id
 
 
 async def test_model_client_does_not_retry_failed_calls(

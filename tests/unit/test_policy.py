@@ -171,3 +171,21 @@ def test_agent_rules_text_adds_the_tool_rules_to_the_agency_rules() -> None:
     assert str(policy.MAX_SENDS_PER_RUN) in text
     assert "hand_over" in text
     assert "bank" in text
+
+
+# --- phase 5b: the emergency acknowledgement -------------------------------------------------------
+
+
+def test_the_emergency_acknowledgement_is_a_fixed_text_with_safety_advice() -> None:
+    text = policy.emergency_ack_text("Leo Marsh")
+    assert text.startswith("Dear Leo Marsh,")
+    assert "member of staff" in text and "999" in text
+    assert policy.emergency_ack_text(None).startswith("Hello,")
+    assert policy.emergency_ack_text("Leo") == policy.emergency_ack_text("Leo")
+
+
+def test_chase_after_is_shorter_for_more_urgent_cases() -> None:
+    hours = policy.CHASE_AFTER
+    assert set(hours) == set(policy.Urgency)
+    assert 0 < hours[policy.Urgency.EMERGENCY] <= hours[policy.Urgency.URGENT]
+    assert hours[policy.Urgency.URGENT] < hours[policy.Urgency.ROUTINE]

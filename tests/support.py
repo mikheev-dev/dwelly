@@ -14,8 +14,11 @@ from typing import Any
 
 import asyncpg
 import pytest
+from openai.types.chat import ParsedChatCompletionMessage, ParsedFunctionToolCall
+from openai.types.chat.parsed_function_tool_call import ParsedFunction
 from pydantic import BaseModel
 
+from dwelly.agent.tools import TOOLS
 from dwelly.mail.wire import Address, Message, MessageHeaders, format_time
 from dwelly.model.client import CallRecord, Messages
 from dwelly.model.fakes import FakeCall, FakeModelClient
@@ -163,3 +166,27 @@ class RuleModel(FakeModelClient):
                 return answer, self.record(purpose, messages)  # type: ignore[return-value]
         fallback = TriageOutput(auto_reply=False, issues=[self.default])
         return fallback, self.record(purpose, messages)  # type: ignore[return-value]
+
+
+def tool_message(*calls: BaseModel) -> ParsedChatCompletionMessage[Any]:
+    """An assistant message that calls tools, as `ModelClient.tools` returns it (arguments parsed).
+
+    Each call is a tool arguments model of `dwelly.agent.tools`; the tool name comes from `TOOLS`.
+    """
+    names = {model: name for name, model, _ in TOOLS}
+    return ParsedChatCompletionMessage[Any](
+        role="assistant",
+        content=None,
+        tool_calls=[
+            ParsedFunctionToolCall(
+                id=f"call_{number}",
+                type="function",
+                function=ParsedFunction(
+                    name=names[type(args)],
+                    arguments=args.model_dump_json(),
+                    parsed_arguments=args,
+                ),
+            )
+            for number, args in enumerate(calls, start=1)
+        ],
+    )

@@ -8,12 +8,15 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from dwelly.agent.dispatcher import DispatcherTiming
+from dwelly.agent.loop import AgentTiming
 from dwelly.core.config import MockSettings, Settings
 from dwelly.mail.api import MailboxApi
 from dwelly.mail.sync import SyncTiming
@@ -29,16 +32,27 @@ from tests.support import DbSchema, RuleModel
 
 logger = logging.getLogger(__name__)
 
+PLAYER_TICK_S = 0.05
 MAIL_KEY = "mocked"
 CONTROL_KEY = "mock-control"
 FAST = SyncTiming(interval_s=0.03, backoff_base_s=0.03, backoff_cap_s=0.1)
+
+
+@dataclass
+class Correspondent:
+    """A scripted person: `replies` are said in order, one per email the agency sends them."""
+
+    email: str
+    replies: list[str] = field(default_factory=list)
 
 
 class Harness:
     """One running system for a test: mock server, `Service`, `Store` and a client on the mock.
 
     Start with `async with Harness.running(db) as h`. Knobs: `inject` plays a correspondent,
-    `fail_mail_api*` and `restart_mock` break the mailbox, `restart_service` restarts the agent.
+    `play` answers the agency's mail with scripted replies, `fail_mail_api*` and `restart_mock`
+    break the mailbox, `restart_service` restarts the agent. Pass `case_model` to run the
+    dispatcher and the case agent too (without it only sync and triage run).
     """
 
     def __init__(
@@ -46,10 +60,13 @@ class Harness:
         db: DbSchema,
         timing: SyncTiming = FAST,
         model: FakeModelClient | None = None,
+        case_model: FakeModelClient | None = None,
     ) -> None:
         self.db = db
         self.timing = timing
         self.model = model or RuleModel()
+        self.case_model = case_model
+        self.players: asyncio.Task[None] | None = None
         self.mock_settings = MockSettings(
             api_key=MAIL_KEY, control_key=CONTROL_KEY, ANTHROPIC_API_KEY="unused"
         )
@@ -71,13 +88,14 @@ class Harness:
         db: DbSchema,
         timing: SyncTiming = FAST,
         model: FakeModelClient | None = None,
+        case_model: FakeModelClient | None = None,
     ) -> AsyncIterator[Harness]:
         """Start mock and service; on exit stop them and close the store and sessions.
 
-        `model` stands in for the language model; the default `RuleModel` files every
-        email as one routine case.
+        `model` stands in for triage's model; the default `RuleModel` files every email as
+        one routine case. `case_model` stands in for the case agent's model.
         """
-        harness = cls(db, timing, model)
+        harness = cls(db, timing, model, case_model)
         harness.store = await Store.open(db.url, schema=db.schema)
         harness.http = aiohttp.ClientSession()
         await harness.start_mock()
@@ -86,6 +104,7 @@ class Harness:
         try:
             yield harness
         finally:
+            await harness.stop_players()
             await harness.stop_service()
             await harness.stop_mock()
             await harness.http.close()
@@ -158,6 +177,9 @@ class Harness:
             timing=self.timing,
             model=self.model,  # type: ignore[arg-type]
             triage_timing=TriageTiming(interval_s=0.03),
+            case_model=self.case_model,  # type: ignore[arg-type]
+            dispatcher_timing=DispatcherTiming(interval_s=0.03),
+            agent_timing=AgentTiming(pending_wait_s=1.0, pending_poll_s=0.02),
         )
         self.service_task = asyncio.create_task(self.service.run())
 
@@ -200,6 +222,51 @@ class Harness:
         ) as response:
             response.raise_for_status()
             return Message.model_validate(await response.json())
+
+    def play(self, *people: Correspondent) -> None:
+        """Answer the agency's emails to these people with their scripted replies.
+
+        A reply is injected (in reply to the agency's email) once the agency is idle: no case
+        is being worked on. So a run is never interrupted by the very person it just wrote to;
+        tests that want an interruption use `inject` themselves.
+        """
+        self.players = asyncio.create_task(
+            self.answer_loop({p.email: p for p in people})
+        )
+
+    async def stop_players(self) -> None:
+        task, self.players = self.players, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def idle(self) -> bool:
+        """True when no case is claimed and nothing waits for triage."""
+        busy = await self.store.pool.fetchval(
+            "SELECT count(*) FROM cases WHERE claimed_by IS NOT NULL"
+        )
+        return not busy and not await self.store.untriaged_inbound(1)
+
+    async def answer_loop(self, people: dict[str, Correspondent]) -> None:
+        answered: set[str] = set()
+        while True:
+            await asyncio.sleep(PLAYER_TICK_S)
+            for mail in await self.outbox():
+                person = people.get(mail.to[0].email)
+                if mail.id in answered or person is None or not person.replies:
+                    continue
+                if not await self.idle():
+                    break
+                answered.add(mail.id)
+                await self.inject(
+                    person.replies.pop(0),
+                    person.email,
+                    subject=f"Re: {mail.subject}",
+                    in_reply_to=mail.id,
+                )
 
     async def outbox(self) -> list[Message]:
         """Emails the agency sent, as the mock saw them."""

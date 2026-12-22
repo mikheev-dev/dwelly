@@ -29,6 +29,11 @@ async def seed(db: DbSchema, status: str = "needs_operator") -> int:
             "INSERT INTO case_messages (case_id, message_id) VALUES ($1, 'msg_1')",
             case_id,
         )
+        await store.pool.execute(
+            "INSERT INTO case_parties (case_id, email, role) "
+            "VALUES ($1, 'aisha@example.com', 'tenant')",
+            case_id,
+        )
         await store.apply_triage(
             "msg_1", [], suspicious=True, risk_reason="asks for data"
         )
@@ -196,7 +201,11 @@ async def set_status(db: DbSchema, case_id: int, status: str) -> None:
     [
         ("decline", "too dear", {"kind": "decline"}),
         ("close", "", {"kind": "close"}),
-        ("send_text", "Hello Aisha", {"kind": "send_text"}),
+        (
+            "send_text",
+            "Hello Aisha",
+            {"kind": "send_text", "to": "aisha@example.com"},
+        ),
         ("instruction", "Ask for photos", {"kind": "instruction"}),
     ],
 )

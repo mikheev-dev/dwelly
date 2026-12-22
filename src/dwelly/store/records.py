@@ -132,8 +132,9 @@ class CaseAction:
 
 @dataclass(frozen=True)
 class StoredCall:
-    """A `model_calls` row: the call record plus the case it was for and any error text."""
+    """A `model_calls` row: the call record plus the case and run it was for and any error text."""
 
     record: CallRecord
     case_id: int | None
     error: str | None
+    run_id: str | None = None

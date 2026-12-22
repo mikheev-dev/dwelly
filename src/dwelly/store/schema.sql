@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS case_messages (
 
 -- A case's history, one row per happening (linked email, operator decision, quote, ...).
 -- `seq` is global and increasing, so it orders events across cases; events of kind 'email' and
--- 'decision' (and the cabinet's 'operator_decision') make a case need a run (see `handled_upto`). `data` holds kind-specific details,
+-- 'decision' (and the cabinet's 'operator_decision' and the dispatcher's 'no_reply') make a case need a run (see `handled_upto`). `data` holds kind-specific details,
 -- `sim_time` is the mock's simulated time when known.
 CREATE TABLE IF NOT EXISTS events (
     seq      bigserial PRIMARY KEY,
@@ -112,3 +112,14 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS triage_note text;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS suspicious boolean NOT NULL DEFAULT false;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS risk_reason text;
 ALTER TABLE messages DROP COLUMN IF EXISTS risk_flags;
+
+-- Phase 5b: the case agent run a model call belongs to (NULL for triage calls).
+ALTER TABLE model_calls ADD COLUMN IF NOT EXISTS run_id text;
+
+-- Review fixes of phase 5b. waiting_party / waiting_since: who the agent waits for and since when
+-- (sim time), set by `wait_for`, for silence (D21). run_failures / retry_after: failed runs in a row
+-- and the real time before which the case is not claimed again (backoff).
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS waiting_party text;
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS waiting_since timestamptz;
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS run_failures integer NOT NULL DEFAULT 0;
+ALTER TABLE cases ADD COLUMN IF NOT EXISTS retry_after timestamptz;

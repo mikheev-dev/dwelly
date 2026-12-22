@@ -117,7 +117,12 @@ emails. Quoted history has been removed from the emails."""
         return "\n".join(lines) or "- nothing yet"
 
     def staff(self) -> str:
-        """Operator decisions, as instructions from staff (empty text when there are none)."""
+        """Operator decisions, as instructions from staff (empty text when there are none).
+
+        A decision the system carried out itself (an event with its `decision_seq`: text sent
+        verbatim, case closed) is marked done, so the model does not do it again.
+        """
+        done = {e.data["decision_seq"] for e in self.events if "decision_seq" in e.data}
         lines = []
         for event in self.events:
             if event.kind not in STAFF_KINDS:
@@ -126,6 +131,8 @@ emails. Quoted history has been removed from the emails."""
             amount = event.data.get("amount")
             prefix = f"[{label}] " if label else ""
             suffix = f" (amount: £{amount})" if amount is not None else ""
+            if event.seq in done:
+                suffix += " (already carried out by the system)"
             lines.append(f"- {prefix}{one_line(event.text)}{suffix}")
         if not lines:
             return ""
@@ -142,6 +149,24 @@ emails. Quoted history has been removed from the emails."""
             f"Case events:\n{self.history()}",
             self.staff(),
             "Decide the next step and call a tool.",
+        ]
+        return "\n\n".join(part for part in parts if part)
+
+    def news(self) -> str:
+        """What arrived while the agent was working: the new emails, other events, staff instructions.
+
+        `mail` and `events` of this prompt are only the new ones (the loop passes them).
+        """
+        emails = "\n\n".join(self.email_block(item) for item in self.mail)
+        parts = [
+            "New since your last step (re-plan with it before you act):",
+            emails,
+            "\n".join(
+                f"- {event.kind}: {one_line(event.text)}"
+                for event in self.events
+                if event.kind not in HISTORY_KINDS
+            ),
+            self.staff(),
         ]
         return "\n\n".join(part for part in parts if part)
 
