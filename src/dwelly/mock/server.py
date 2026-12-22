@@ -4,11 +4,12 @@ Translates requests to `MockMailbox` calls and `MailboxError`s to the spec's err
 The mailbox routes use the agent's API key, the `/_mock/*` routes a separate control key.
 """
 
+import asyncio
 import hmac
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import aiohttp
@@ -29,8 +30,10 @@ from dwelly.mail.wire import (
     format_time,
     parse_time,
 )
-from dwelly.mock.mailbox import MailboxError, MockMailbox, SimClock
+from dwelly.mock.mailbox import MailboxError, MockMailbox, Scenario, SimClock
 from dwelly.mock.model_proxy import ModelProxy
+from dwelly.mock.personas import HaikuWriter, Rehearsal, Writer
+from dwelly.mock.transcript import build_transcript, render_text
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +111,8 @@ def query_choice[T](request: web.Request, name: str, kind: Any) -> T | None:
 class MockServer:
     """Request handlers and middleware over one `MockMailbox` and its `SimClock`.
 
-    Also owns the `ModelProxy`, whose routes are added to the same app.
+    Also owns the `ModelProxy`, whose routes are added to the same app, and, when a `scenario` is
+    given and `scenario_mode` is not `off`, the `Rehearsal` that plays personas and beats.
     """
 
     def __init__(
@@ -117,11 +121,29 @@ class MockServer:
         mailbox: MockMailbox,
         clock: SimClock,
         session: aiohttp.ClientSession | None = None,
+        scenario: Scenario | None = None,
+        writer: Writer | None = None,
     ) -> None:
         self.settings = settings
         self.proxy = ModelProxy(settings, session)
         self.mailbox = mailbox
         self.clock = clock
+        self.rehearsal: Rehearsal | None = None
+        if scenario is not None and settings.scenario_mode != "off":
+            self.rehearsal = Rehearsal(
+                scenario,
+                settings.scenario_mode,
+                mailbox,
+                clock,
+                writer or HaikuWriter(self.proxy),
+                max_usd=settings.max_usd,
+                spent_usd=lambda: self.proxy.total_usd,
+            )
+        self.roles = {
+            c.email.lower(): c.role for c in (scenario.contacts if scenario else [])
+        }
+        if scenario is not None:
+            self.roles |= {p.email.lower(): p.role for p in scenario.personas}
 
     def build(self) -> web.Application:
         """The aiohttp app: middlewares, all routes and the proxy's session lifecycle."""
@@ -135,11 +157,24 @@ class MockServer:
                 web.post("/_mock/inbound", self.inbound),
                 web.post("/_mock/advance", self.advance),
                 web.get("/_mock/clock", self.read_clock),
+                web.get("/_mock/transcript", self.transcript),
+                web.get("/_mock/usage", self.usage),
                 *self.proxy.routes(),
             ]
         )
         app.cleanup_ctx.append(self.proxy.lifespan)
+        app.cleanup_ctx.append(self.rehearsal_lifespan)
         return app
+
+    async def rehearsal_lifespan(self, app: web.Application) -> AsyncIterator[None]:
+        """Run the rehearsal in the background while the app lives."""
+        task = asyncio.create_task(self.rehearsal.run()) if self.rehearsal else None
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     @web.middleware
     async def log_requests(
@@ -235,12 +270,57 @@ class MockServer:
     async def read_clock(self, request: web.Request) -> web.Response:
         return web.json_response({"now": format_time(self.clock.now())})
 
+    async def transcript(self, request: web.Request) -> web.Response:
+        """`GET /_mock/transcript`: all mail by person as JSON, or `?format=text` for reading."""
+        rehearsal = self.rehearsal
+        transcript = build_transcript(
+            self.mailbox,
+            self.clock.now(),
+            self.settings.scenario_mode,
+            sorted(rehearsal.selected) if rehearsal else [],
+            self.roles,
+            list(rehearsal.fired.values()) if rehearsal else [],
+            rehearsal.manual_steps() if rehearsal else [],
+        )
+        if request.query.get("format") == "text":
+            return web.Response(text=render_text(transcript))
+        return model_response(transcript)
+
+    async def usage(self, request: web.Request) -> web.Response:
+        """`GET /_mock/usage`: the agent's model cost (through the proxy) and the personas' cost, apart."""
+        personas = self.rehearsal.usage if self.rehearsal else None
+        agent_usd = self.proxy.total_usd
+        persona_usd = personas.usd if personas else 0.0
+        return web.json_response(
+            {
+                "agent": {
+                    "calls": self.proxy.calls,
+                    "usd": agent_usd,
+                    "usd_by_model": self.proxy.usd_by_model,
+                },
+                "personas": {
+                    "calls": personas.calls if personas else 0,
+                    "prompt_tokens": personas.prompt_tokens if personas else 0,
+                    "completion_tokens": personas.completion_tokens if personas else 0,
+                    "usd": persona_usd,
+                },
+                "total_usd": agent_usd + persona_usd,
+                "max_usd": self.settings.max_usd,
+            }
+        )
+
 
 def create_app(
     settings: MockSettings,
     mailbox: MockMailbox,
     clock: SimClock,
     session: aiohttp.ClientSession | None = None,
+    scenario: Scenario | None = None,
+    writer: Writer | None = None,
 ) -> web.Application:
-    """`session` is the HTTP session for the upstream LLM; by default the app owns one."""
-    return MockServer(settings, mailbox, clock, session).build()
+    """`session` is the HTTP session for the upstream LLM; by default the app owns one.
+
+    `scenario` switches on personas and beats (per `settings.scenario_mode`); `writer` replaces
+    the Haiku writer (tests).
+    """
+    return MockServer(settings, mailbox, clock, session, scenario, writer).build()

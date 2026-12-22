@@ -125,6 +125,8 @@ class MockSettings(EnvSettings):
         float, Field(gt=0, allow_inf_nan=False, description="a positive number")
     ] = 5.0
     upstream_url: str = "https://api.anthropic.com/v1/chat/completions"
+    # `off` (no personas or beats), `morning` (cases 1-6), `stress` (all) or case ids like `7,10`
+    scenario_mode: str = "off"
     anthropic_api_key: Annotated[
         SecretStr | None, Field(validation_alias="ANTHROPIC_API_KEY")
     ] = None

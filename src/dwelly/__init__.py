@@ -27,7 +27,8 @@ Module map:
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
 - `service`: wires settings, store, API client, sync, triage and the dispatcher; handles shutdown signals
 - `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
-- `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`)
+- `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`) plus the rehearsal:
+  `cast` (personas and beats as data), `personas` (engine), `transcript`, `checks` (`dwelly-check-run`)
 """
 
 import asyncio

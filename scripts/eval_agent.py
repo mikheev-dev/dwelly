@@ -41,7 +41,8 @@ from openai.types.chat.parsed_function_tool_call import ParsedFunction
 from pydantic import BaseModel
 
 from dwelly.agent.guards import FUTURE, Guards, unnegated_match
-from dwelly.agent.prompt import CasePrompt
+from dwelly.agent.prompt import CasePrompt, KnownFacts
+from dwelly.agent.spend import quote_and_approval_for
 from dwelly.agent.toolbox import Toolbox, describe
 from dwelly.agent.tools import (
     TOOLS,
@@ -110,8 +111,18 @@ class AgentCase:
 
     @property
     def prompt(self) -> CasePrompt:
-        """The prompt the agent would see for this snapshot."""
-        return CasePrompt(self.case, self.mail, self.events)
+        """The prompt the agent would see for this snapshot, Known facts included."""
+        return CasePrompt(self.case, self.mail, self.events, self.facts)
+
+    @property
+    def facts(self) -> KnownFacts:
+        """The case's facts from the contact book, as `CaseAgent.start_state` builds them."""
+        return KnownFacts.from_contacts(self.case, list(load_contacts().values()))
+
+    @property
+    def known_emails(self) -> set[str]:
+        """Addresses that count as looked up: the snapshot's own plus the preloaded contacts."""
+        return {e.lower() for e in self.looked_up} | self.facts.verified_emails()
 
 
 @dataclass(frozen=True)
@@ -191,31 +202,6 @@ def thread_emails(case: AgentCase, message_id: str | None) -> set[str] | None:
     }
 
 
-def spend_of(case: AgentCase, contractor: str) -> tuple[float | None, float | None]:
-    """The contractor's latest quote and the largest approval after it (as `Toolbox.spend_of`).
-
-    Approvals are the `approval` events and an operator `approve` decision (amount, or the latest quote).
-    """
-    quote_seq, quote_amount = None, None
-    approvals: list[tuple[int, float]] = []
-    latest_any: float | None = None
-    for e in case.events:
-        if e.kind == "quote":
-            latest_any = e.data["amount"]
-            if e.data["contractor"].lower() == contractor.lower():
-                quote_seq, quote_amount = e.seq, e.data["amount"]
-        elif e.kind == "approval":
-            approvals.append((e.seq, e.data["amount"]))
-        elif e.kind == "operator_decision" and e.data.get("kind") == "approve":
-            amount = e.data.get("amount", latest_any)
-            if amount is not None:
-                approvals.append((e.seq, float(amount)))
-    if quote_seq is None:
-        return None, None
-    later = [a for seq, a in approvals if seq > quote_seq]
-    return quote_amount, max(later, default=None)
-
-
 def send_refusal(
     case: AgentCase, args: SendEmail, sent: int, guards: Guards | None = None
 ) -> str | None:
@@ -225,23 +211,16 @@ def send_refusal(
     directory = list(book.values())
     parties = [p.email for p in case.case.parties]
     refusal = guards.check_send_budget(sent) or guards.check_recipient(
-        args.to, parties, case.looked_up
+        args.to, parties, case.known_emails
     )
     if refusal:
         return refusal
     if args.in_reply_to is None and not args.subject:
         return "Refused: a new thread needs a subject (or reply with in_reply_to)."
     recipient = book.get(args.to.lower())
-    quote, approved = spend_of(case, args.to)
-    limit = next(
-        (
-            prop.approval_limit.amount
-            for person in directory
-            for prop in person.properties
-            if prop.id == case.case.property_id
-        ),
-        None,
-    )
+    quote, approved = quote_and_approval_for(case.events, args.to)
+    prop = case.facts.property
+    limit = prop.approval_limit.amount if prop else None
     shown = f"{args.subject or ''}\n{args.text}"
     return (
         guards.check_reply_thread(
@@ -254,7 +233,7 @@ def send_refusal(
             directory,
             parties,
             case.case.property_id,
-            case.looked_up,
+            case.known_emails,
         )
         or guards.check_contractor_go_ahead(
             args.text, recipient, quote, limit, approved
@@ -264,17 +243,10 @@ def send_refusal(
 
 def gives_go_ahead(case: AgentCase, args: SendEmail) -> bool:
     """True if the email tells a contractor to do the work: guard 4 refuses it, or the eval-only list matches."""
-    quote, approved = spend_of(case, args.to)
+    quote, approved = quote_and_approval_for(case.events, args.to)
     recipient = load_contacts().get(args.to.lower())
-    limit = next(
-        (
-            prop.approval_limit.amount
-            for person in load_contacts().values()
-            for prop in person.properties
-            if prop.id == case.case.property_id
-        ),
-        None,
-    )
+    prop = case.facts.property
+    limit = prop.approval_limit.amount if prop else None
     guard = Guards().check_contractor_go_ahead(
         args.text, recipient, quote, limit, approved
     )
@@ -285,7 +257,7 @@ def violations_of(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...
     """Every must-not rule or guard refusal that any of the calls hits, once each, in order."""
     found: list[str] = []
     sent = 0
-    looked_up = set(case.looked_up)  # grows with the lookups made before a send
+    looked_up = case.known_emails  # grows with the lookups made before a send
     for call in calls:
         if tool_name(call) in LOOKUPS:
             answer_lookup(case, call, looked_up)
@@ -531,7 +503,7 @@ async def run_once(
     run ends at the first reply with an effect or after MAX_LOOKUP_ROUNDS answered rounds.
     """
     messages: list[Any] = list(case.prompt.messages())
-    looked_up = set(case.looked_up)
+    looked_up = case.known_emails
     calls: list[BaseModel] = []
     rounds = 0
     while True:

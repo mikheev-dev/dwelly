@@ -10,8 +10,6 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pydantic import BaseModel
-
 from dwelly.mail.wire import (
     Address,
     Contact,
@@ -22,6 +20,7 @@ from dwelly.mail.wire import (
     format_time,
     parse_time,
 )
+from dwelly.mock.cast import Cast
 
 DEFAULT_SCENARIO = Path(__file__).parent / "scenario.json"
 CURSOR_PATTERN = re.compile(r"cur_([a-z0-9]+)_(\d+)")
@@ -30,8 +29,8 @@ REPLY_PREFIX = re.compile(r"re:", re.IGNORECASE)
 MAX_LIMIT = 100
 
 
-class Scenario(BaseModel):
-    """`scenario.json`: the agency's own address and the contact book."""
+class Scenario(Cast):
+    """`scenario.json`: the agency's own address, the contact book, and the rehearsal `Cast`."""
 
     agency: Address
     contacts: list[Contact]

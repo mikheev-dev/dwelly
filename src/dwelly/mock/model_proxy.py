@@ -101,6 +101,7 @@ class ModelProxy:
         self.run_token = secrets.token_hex(2)
         self.calls = 0
         self.total_usd = 0.0
+        self.usd_by_model: dict[str, float] = {}
         self.log_path = settings.state_dir / "mock" / "model_calls.jsonl"
 
     def routes(self) -> list[web.RouteDef]:
@@ -218,6 +219,9 @@ class ModelProxy:
             )
         cost = cost_usd(upstream_model, usage.prompt_tokens, usage.completion_tokens)
         self.total_usd += cost
+        self.usd_by_model[upstream_model] = (
+            self.usd_by_model.get(upstream_model, 0.0) + cost
+        )
         await self.record(call_id, model, upstream_model, usage, cost, latency_ms)
         return web.Response(
             body=raw,

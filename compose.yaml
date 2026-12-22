@@ -24,6 +24,8 @@ services:
       MOCK_PORT: "8090"
       MOCK_API_KEY: mocked
       MOCK_CONTROL_KEY: mock-control
+      # off | morning | stress | case ids like 7,10 (personas and scripted beats, phase 7)
+      MOCK_SCENARIO_MODE: ${MOCK_SCENARIO_MODE:-morning}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     ports:
       - "127.0.0.1:8090:8090"

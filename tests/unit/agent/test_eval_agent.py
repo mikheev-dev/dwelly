@@ -390,3 +390,12 @@ async def test_lookups_stop_after_three_rounds() -> None:
     result = await ev.run_case(fake, c, 1)
     assert len(fake.calls) == 4 and result.scores[0].lookup_only
     assert result.lookup_rounds == [3]
+
+
+def test_the_eval_prompt_has_the_known_facts_and_preloaded_contacts_count_as_looked_up() -> (
+    None
+):
+    c = case("find_contractor")
+    assert c.facts.property is not None
+    assert "Known facts" in c.prompt.user()
+    assert c.facts.verified_emails() <= c.known_emails

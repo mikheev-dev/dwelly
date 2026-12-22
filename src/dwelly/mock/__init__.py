@@ -1,7 +1,8 @@
 """Local mock of the mailbox server: entry point `dwelly-mock` (separate from the agent).
 
 Serves the mailbox API from memory, `/_mock/*` control routes, and a model proxy that forwards to
-Anthropic. Parts: `mailbox` (state and rules), `server` (HTTP routes), `model_proxy`.
+Anthropic. Parts: `mailbox` (state and rules), `server` (HTTP routes), `model_proxy`; the rehearsal:
+`cast` (personas and beats as data), `personas` (the engine), `transcript`, `checks` (`dwelly-check-run`).
 """
 
 import logging
@@ -21,7 +22,7 @@ async def build_app(settings: MockSettings) -> web.Application:
     scenario = await load_scenario()
     clock = SimClock(settings.start, settings.time_factor)
     mailbox = MockMailbox(scenario.agency, scenario.contacts, clock)
-    return create_app(settings, mailbox, clock)
+    return create_app(settings, mailbox, clock, scenario=scenario)
 
 
 def main() -> None:
