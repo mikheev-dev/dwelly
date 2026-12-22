@@ -1,7 +1,9 @@
 """The agent's memory: Postgres through an `asyncpg` pool (tables in `schema.sql`).
 
 Methods are short transactions. Rows come back as small dataclasses or wire models.
-`MailboxSync` writes mail; the `Dispatcher` claims cases through it and `CaseAgent` reads and writes them.
+`MailboxSync` writes mail; the `Dispatcher` claims cases through it and `CaseAgent` reads and writes them:
+a run reads its case once (`load_run_snapshot`), then only what changed (`news_after`), and ends it with
+`end_run` / `hand_over`. Business rules about quotes and approvals live in `agent.spend`, not here.
 """
 
 import asyncio
@@ -20,14 +22,13 @@ from dwelly.policy import CHASE_AFTER, Mail, Urgency, case_deadline, more_urgent
 from dwelly.store.records import (
     CaseAction,
     CaseMail,
-    CaseRun,
+    CaseNews,
     CaseView,
     Party,
     Reconciliation,
-    StoredApproval,
+    RunSnapshot,
     StoredCall,
     StoredEvent,
-    StoredQuote,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,8 @@ RUNNABLE_STATUSES = ["open", "waiting"]
 # The emergency acknowledgement is tried this many times (rejected sends), then given up.
 MAX_ACK_ATTEMPTS = 3
 ACK_PURPOSE = "emergency_ack"
+# What the `fetch_*` helpers read from: the pool, or a connection inside a transaction.
+type Db = asyncpg.Pool | asyncpg.Connection
 
 
 def text_hash(text: str) -> str:
@@ -287,9 +290,7 @@ class Store:
             sim_time,
         )
 
-    async def claim_case(
-        self, run_id: str, urgent_only: bool = False
-    ) -> CaseRun | None:
+    async def claim_case(self, run_id: str, urgent_only: bool = False) -> int | None:
         """Claim the most urgent free case that needs a run (run-events newer than `handled_upto`).
 
         `urgent_only` skips routine cases (the dispatcher keeps one slot for urgent work).
@@ -297,9 +298,10 @@ class Store:
         One short transaction, no lock held afterwards: `claimed_by` keeps others away.
         There is no timeout; whoever starts runs releases the claim (`finish_case`,
         `release_claim`), and a restart releases all (`release_all_claims`).
-        Order: urgency (`URGENCIES`), earliest deadline, oldest case. None when nothing is due.
+        Order: urgency (`URGENCIES`), earliest deadline, oldest case. Returns the case id, None
+        when nothing is due.
         """
-        row = await self.pool.fetchrow(
+        return await self.pool.fetchval(
             """
             UPDATE cases SET claimed_by = $3, updated_at = now()
             WHERE id = (
@@ -316,9 +318,7 @@ class Store:
                 LIMIT 1
                 FOR UPDATE OF c SKIP LOCKED
             )
-            RETURNING id, title, urgency, deadline,
-                (SELECT max(seq) FROM events
-                 WHERE case_id = cases.id AND kind = ANY($1)) AS last_seq
+            RETURNING id
             """,
             RUN_EVENT_KINDS,
             RUNNABLE_STATUSES,
@@ -326,7 +326,6 @@ class Store:
             list(URGENCIES),
             urgent_only,
         )
-        return None if row is None else CaseRun(**dict(row))
 
     async def finish_case(self, case_id: int, run_id: str, seen_upto: int) -> bool:
         """End a run: `handled_upto` moves to `seen_upto` and the claim is cleared.
@@ -361,44 +360,52 @@ class Store:
         )
         return int(result.rsplit(" ", 1)[1])
 
-    async def seen_upto_locked(self, case_id: int) -> int:
-        """The newest run-event the case has, read under the case row lock.
+    async def load_run_snapshot(self, case_id: int) -> RunSnapshot:
+        """The case, all its events and mail, read in one transaction under the case row lock.
 
         An operator decision commits under the same lock, so one in flight is either waited for
-        (and seen) or gets a higher `seq` than the number returned: it cannot fall below
-        `handled_upto` unseen. `LookupError` for an unknown case.
+        (and is in the snapshot) or gets a higher `seq` than `seen_upto`. `LookupError` for an
+        unknown case.
         """
         async with self.pool.acquire() as connection, connection.transaction():
-            found = await connection.fetchval(
+            locked = await connection.fetchval(
                 "SELECT id FROM cases WHERE id = $1 FOR UPDATE", case_id
             )
-            if found is None:
+            if locked is None:
                 raise LookupError(f"case {case_id} does not exist")
-            return await connection.fetchval(
-                "SELECT coalesce(max(seq), 0) FROM events "
-                "WHERE case_id = $1 AND kind = ANY($2)",
-                case_id,
-                RUN_EVENT_KINDS,
+            case = await self.fetch_case(connection, case_id)
+            events = await self.fetch_events(connection, case_id)
+            mail = await self.fetch_mail(connection, case_id)
+        assert case is not None
+        seen_upto = max((e.seq for e in events if e.kind in RUN_EVENT_KINDS), default=0)
+        return RunSnapshot(case, events, mail, seen_upto)
+
+    async def news_after(self, case_id: int, seen_upto: int) -> CaseNews:
+        """What a running agent has not seen: the case now, run-events after `seen_upto`, their emails.
+
+        Events are read before mail, so every `email` event found has its message (one query for
+        all of them). `LookupError` when the case is gone.
+        """
+        async with self.pool.acquire() as connection:
+            events = await self.fetch_events(
+                connection, case_id, after_seq=seen_upto, run_events_only=True
             )
+            message_ids = [
+                e.data["message_id"]
+                for e in events
+                if e.kind == "email" and e.data.get("message_id")
+            ]
+            mail = (
+                await self.fetch_mail(connection, case_id, message_ids)
+                if message_ids
+                else []
+            )
+            case = await self.fetch_case(connection, case_id)
+        if case is None:
+            raise LookupError(f"case {case_id} does not exist")
+        return CaseNews(case, events, mail)
 
-    async def run_events_after(self, case_id: int, seq: int) -> list[StoredEvent]:
-        """The case's run-events newer than `seq`, oldest first (what a running agent has not seen)."""
-        rows = await self.pool.fetch(
-            "SELECT seq, case_id, kind, text, data FROM events "
-            "WHERE case_id = $1 AND seq > $2 AND kind = ANY($3) ORDER BY seq",
-            case_id,
-            seq,
-            RUN_EVENT_KINDS,
-        )
-        return [StoredEvent(**dict(row)) for row in rows]
-
-    async def case_status(self, case_id: int) -> str | None:
-        """The case's status, or None for an unknown case."""
-        return await self.pool.fetchval(
-            "SELECT status FROM cases WHERE id = $1", case_id
-        )
-
-    async def untriaged_from(self, emails: list[str]) -> int:
+    async def count_untriaged_from(self, emails: list[str]) -> int:
         """How many stored inbound emails from these addresses wait for triage (case-insensitive)."""
         return await self.pool.fetchval(
             "SELECT count(*) FROM messages WHERE direction = 'inbound' "
@@ -406,7 +413,7 @@ class Store:
             [email.lower() for email in emails],
         )
 
-    async def write_no_reply(self, now: datetime) -> list[int]:
+    async def write_due_no_reply_events(self, now: datetime) -> list[int]:
         """Silence (D21): one `no_reply` event for each waiting case whose awaited party stayed silent.
 
         `waiting_party` / `waiting_since` come from `wait_for`. Due when no email from the party
@@ -467,17 +474,19 @@ class Store:
             seconds,
         )
 
-    async def emergency_cases_to_ack(self) -> list[int]:
+    async def emergency_cases_to_ack(self, case_id: int | None = None) -> list[int]:
         """Emergency cases whose acknowledgement is not sent yet (and not given up on), oldest first.
 
         An acknowledgement is a `send_started` event with `data.purpose == "emergency_ack"`.
         Done: one of them has a `sent` event. Given up: `MAX_ACK_ATTEMPTS` of them were rejected
         (`send_failed`). One still unresolved is listed: its send may need `reconcile_sends`.
+        `case_id` checks that one case only.
         """
         rows = await self.pool.fetch(
             """
             SELECT c.id FROM cases c
             WHERE c.urgency = 'emergency' AND c.status <> 'closed'
+              AND ($3::bigint IS NULL OR c.id = $3)
               AND NOT EXISTS (
                   SELECT 1 FROM events s JOIN events d ON d.case_id = s.case_id
                       AND d.kind = 'sent' AND (d.data->>'send_seq')::bigint = s.seq
@@ -491,18 +500,30 @@ class Store:
             """,
             ACK_PURPOSE,
             MAX_ACK_ATTEMPTS,
+            case_id,
         )
         return [row["id"] for row in rows]
+
+    async def ack_still_due(self, case_id: int) -> bool:
+        """True while this case is one of `emergency_cases_to_ack`."""
+        return bool(await self.emergency_cases_to_ack(case_id))
 
     # --- the case agent's tools ----------------------------------------------------------------
 
     async def case_mail(self, case_id: int) -> list[CaseMail]:
         """Every message linked to the case, all threads, oldest first, with triage's flag."""
-        rows = await self.pool.fetch(
+        return await self.fetch_mail(self.pool, case_id)
+
+    async def fetch_mail(
+        self, db: Db, case_id: int, message_ids: list[str] | None = None
+    ) -> list[CaseMail]:
+        """Messages linked to the case (only `message_ids` when given), oldest first, with triage's flag."""
+        rows = await db.fetch(
             "SELECT m.body, m.suspicious, m.risk_reason FROM case_messages cm "
             "JOIN messages m ON m.id = cm.message_id WHERE cm.case_id = $1 "
-            "ORDER BY m.date, m.id",
+            "AND ($2::text[] IS NULL OR m.id = ANY($2)) ORDER BY m.date, m.id",
             case_id,
+            message_ids,
         )
         return [
             CaseMail(
@@ -523,7 +544,7 @@ class Store:
         )
         return None if body is None else Message.model_validate(body)
 
-    async def thread_emails(self, message_id: str) -> set[str] | None:
+    async def thread_addresses(self, message_id: str) -> set[str] | None:
         """Every address that wrote or received mail in the thread of this message; None if unknown."""
         rows = await self.pool.fetch(
             "SELECT body FROM messages WHERE thread_id = "
@@ -744,64 +765,30 @@ class Store:
             {"message_id": message_id, "approver": approver, "amount": amount},
         )
 
-    async def case_quotes(self, case_id: int) -> list[StoredQuote]:
-        """The case's recorded quotes, oldest first."""
-        events = [e for e in await self.case_events(case_id) if e.kind == "quote"]
-        return [
-            StoredQuote(
-                e.seq, e.data["message_id"], e.data["contractor"], e.data["amount"]
-            )
-            for e in events
-        ]
-
-    async def case_approvals(self, case_id: int) -> list[StoredApproval]:
-        """The case's approvals, oldest first: the agent's `approval` events and the operator's.
-
-        An `operator_decision` with `data.kind == "approve"` approves `data.amount`, or the quote
-        recorded most recently before it; with no quote and no amount it approves nothing.
-        """
-        found: list[StoredApproval] = []
-        latest_quote: float | None = None
-        for e in await self.case_events(case_id):
-            if e.kind == "quote":
-                latest_quote = e.data["amount"]
-            elif e.kind == "approval":
-                found.append(
-                    StoredApproval(
-                        e.seq,
-                        e.data["message_id"],
-                        e.data["approver"],
-                        e.data["amount"],
-                    )
-                )
-            elif e.kind == "operator_decision" and e.data.get("kind") == "approve":
-                amount = e.data.get("amount", latest_quote)
-                if amount is not None:
-                    found.append(StoredApproval(e.seq, None, "operator", float(amount)))
-        return found
-
-    async def set_outcome(
+    async def end_run(
         self,
         case_id: int,
+        *,
         status: str,
-        summary: str,
+        summary: str | None = None,
         waiting_for: str | None = None,
-        event_kind: str | None = None,
+        event: str | None = None,
         text: str = "",
         data: dict[str, Any] | None = None,
         waiting_party: str | None = None,
     ) -> bool:
-        """The agent's terminal step: set the case status, `summary` and `waiting_for`.
+        """End a run: set the case `status`, `summary` (None keeps it) and `waiting_for`, in one transaction.
 
-        `waiting_party` (who `wait_for` waits on) starts the silence clock (D21) at the newest
-        message date. Adds an event of `event_kind` when given (never a run-event kind), and
-        clears the failure count. Returns False and changes nothing when the operator has taken
-        the case (`manual`). A run's own tools check that the case is still open/waiting before
-        they call this (`Freshness.before_effect`).
+        Also, because every run end means the same for them:
+        - `waiting_party` (who `wait_for` waits on) starts the silence clock (D21) at the newest
+          message date; any other end clears it;
+        - the failure count and its backoff are cleared (the run ended normally).
+        Adds an `event` of that kind when given (never a run-event kind). Returns False and changes
+        nothing when the operator has taken the case (`manual`).
         """
         async with self.pool.acquire() as connection, connection.transaction():
             updated = await connection.fetchval(
-                "UPDATE cases SET status = $2, summary = $3, waiting_for = $4, "
+                "UPDATE cases SET status = $2, summary = COALESCE($3, summary), waiting_for = $4, "
                 "waiting_party = $5::text, run_failures = 0, retry_after = NULL, "
                 "waiting_since = CASE WHEN $5::text IS NULL THEN NULL "
                 "ELSE (SELECT max(date) FROM messages) END, updated_at = now() "
@@ -814,16 +801,41 @@ class Store:
             )
             if updated is None:
                 return False
-            if event_kind is not None:
+            if event is not None:
                 await connection.execute(
                     "INSERT INTO events (case_id, kind, text, data, sim_time) "
                     "VALUES ($1, $2, $3, $4, (SELECT max(date) FROM messages))",
                     case_id,
-                    event_kind,
+                    event,
                     text,
                     data or {},
                 )
         return True
+
+    async def hand_over(
+        self,
+        case_id: int,
+        reason: str,
+        *,
+        text: str | None = None,
+        summary: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> bool:
+        """End a run with a person: `needs_operator`, `waiting_for` = `reason`, a `handover` event.
+
+        `text` is the event text (default: the reason). Used by the agent's `hand_over` tool and by
+        code that stops a run (unknown send outcome, out of steps, repeated failures).
+        """
+        logger.warning("store: case %d goes to the operator: %s", case_id, reason)
+        return await self.end_run(
+            case_id,
+            status="needs_operator",
+            summary=summary,
+            waiting_for=reason,
+            event="handover",
+            text=reason if text is None else text,
+            data=data,
+        )
 
     # --- triage ---------------------------------------------------------------------------------
 
@@ -849,14 +861,31 @@ class Store:
 
     async def case(self, case_id: int) -> CaseView | None:
         """One case as a `CaseView`, or None."""
-        row = await self.pool.fetchrow(CASE_VIEW_SQL + " WHERE c.id = $1", case_id)
-        return None if row is None else case_view(row)
+        return await self.fetch_case(self.pool, case_id)
 
     async def case_events(self, case_id: int) -> list[StoredEvent]:
         """A case's events, oldest first."""
-        rows = await self.pool.fetch(
-            "SELECT seq, case_id, kind, text, data FROM events WHERE case_id = $1 ORDER BY seq",
+        return await self.fetch_events(self.pool, case_id)
+
+    async def fetch_case(self, db: Db, case_id: int) -> CaseView | None:
+        row = await db.fetchrow(CASE_VIEW_SQL + " WHERE c.id = $1", case_id)
+        return None if row is None else case_view(row)
+
+    async def fetch_events(
+        self,
+        db: Db,
+        case_id: int,
+        after_seq: int = 0,
+        run_events_only: bool = False,
+    ) -> list[StoredEvent]:
+        """The case's events with `seq > after_seq` (only run-events when asked), oldest first."""
+        rows = await db.fetch(
+            "SELECT seq, case_id, kind, text, data FROM events "
+            "WHERE case_id = $1 AND seq > $2 AND (NOT $3 OR kind = ANY($4)) ORDER BY seq",
             case_id,
+            after_seq,
+            run_events_only,
+            RUN_EVENT_KINDS,
         )
         return [StoredEvent(**dict(row)) for row in rows]
 

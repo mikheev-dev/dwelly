@@ -8,7 +8,7 @@ from typing import Any
 
 from openai.types.chat import ParsedChatCompletionMessage
 
-from dwelly.agent.loop import AgentTiming, CaseAgent, RunResult
+from dwelly.agent.loop import STALE, TAKEN, AgentTiming, CaseAgent, RunResult, RunState
 from dwelly.agent.tools import (
     Close,
     FindContact,
@@ -79,9 +79,9 @@ async def test_a_run_ends_on_a_terminal_tool_and_records_every_call(
             ),
             wait_for_aisha(),
         )
-        seen = await h.store.seen_upto_locked(h.case_id)
+        seen = (await h.store.load_run_snapshot(h.case_id)).seen_upto
         result = await agent.run(h.case_id, "run-1")
-        assert result == RunResult(finished=True, seen_upto=seen)
+        assert result == RunResult(handled=True, seen_upto=seen)
         assert await case_state(h) == ("waiting", f"{AISHA}: a reply")
         assert len(model.calls) == 3
         calls = await h.store.model_calls()
@@ -119,7 +119,7 @@ async def test_the_run_budget_ends_in_needs_operator(db: DbSchema) -> None:
             h, *[tool_message(FindContact(email=KEYLINE)) for _ in range(8)]
         )
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished
+        assert result.handled
         assert len(model.calls) == 8
         assert await case_state(h) == ("needs_operator", "agent did not finish")
         assert "handover" in await kinds(h)
@@ -186,7 +186,7 @@ async def test_a_send_that_cannot_be_checked_yet_postpones_the_run(
         await h.store.begin_send(h.case_id, AISHA, h.first.thread_id, None, "Lost?")
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert not result.finished
+        assert not result.handled
         assert model.calls == []
         assert (await case_state(h))[0] == "open"
 
@@ -202,7 +202,7 @@ async def test_an_unknowable_send_goes_to_the_operator(
         monkeypatch.setattr(h.store, "reconcile_sends", unknown)
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished and model.calls == []
+        assert result.handled and model.calls == []
         status, reason = await case_state(h)
         assert status == "needs_operator" and "send outcome unknown" in (reason or "")
 
@@ -223,7 +223,7 @@ async def test_taking_the_case_over_stops_the_run_at_the_next_step(
 
         agent, model = agent_for(h, operator_takes_over)
         result = await agent.run(h.case_id, "run-1")
-        assert not result.finished  # the claim is just released
+        assert not result.handled  # the claim is just released
         assert len(model.calls) == 1
         assert (await case_state(h))[0] == "manual"
 
@@ -258,7 +258,9 @@ async def test_a_follow_up_during_a_model_call_blocks_the_stale_send_and_is_seen
         assert "the handle came off" in second[-1]["content"]
         assert second[-1]["role"] == "user"
         # The run saw the follow-up: nothing is left over for another run.
-        assert result.seen_upto == await h.store.seen_upto_locked(h.case_id)
+        assert (
+            result.seen_upto == (await h.store.load_run_snapshot(h.case_id)).seen_upto
+        )
         assert (await case_state(h))[0] == "waiting"
 
 
@@ -349,7 +351,7 @@ async def test_a_close_decision_closes_by_code_with_no_model_call(db: DbSchema) 
         seq = await decide(h, "close", "Solved on the phone")
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished and model.calls == []
+        assert result.handled and model.calls == []
         assert (await case_state(h))[0] == "closed"
         done = [e for e in await h.store.case_events(h.case_id) if e.kind == "close"]
         assert done and done[0].data["decision_seq"] == seq
@@ -363,7 +365,7 @@ async def test_a_send_text_decision_is_sent_verbatim_to_its_recipient_once(
         await decide(h, "send_text", text, to=AISHA)
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished and model.calls == []
+        assert result.handled and model.calls == []
         (mail,) = (await h.api.list_page(direction="outbound")).messages
         assert (mail.to[0].email, mail.text) == (AISHA, text)
         assert mail.thread_id == h.first.thread_id
@@ -416,7 +418,7 @@ async def test_a_run_for_a_case_a_person_took_does_nothing(db: DbSchema) -> None
         )
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert not result.finished and model.calls == []
+        assert not result.handled and model.calls == []
 
 
 async def test_send_text_goes_to_the_decisions_recipient_not_the_last_writer(
@@ -431,7 +433,7 @@ async def test_send_text_goes_to_the_decisions_recipient_not_the_last_writer(
         await decide(h, "send_text", "Please confirm the amount.", to=PETER)
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished and model.calls == []
+        assert result.handled and model.calls == []
         (mail,) = (await h.api.list_page(direction="outbound")).messages
         assert (mail.to[0].email, mail.text) == (PETER, "Please confirm the amount.")
         assert (await case_state(h))[1].startswith(PETER)  # type: ignore[union-attr]
@@ -449,7 +451,7 @@ async def test_send_text_to_someone_who_is_not_a_party_sends_nothing(
             )
         agent, model = agent_for(h)
         result = await agent.run(h.case_id, "run-1")
-        assert result.finished and model.calls == []
+        assert result.handled and model.calls == []
         assert (await h.api.list_page(direction="outbound")).messages == []
         status, reason = await case_state(h)
         assert status == "needs_operator" and "recipient" in (reason or "")
@@ -477,7 +479,9 @@ async def test_close_after_a_new_email_is_refused_and_the_news_goes_back(
         assert next(m for m in second if m["role"] == "tool")["content"].startswith(
             "Refused"
         )
-        assert result.seen_upto == await h.store.seen_upto_locked(h.case_id)
+        assert (
+            result.seen_upto == (await h.store.load_run_snapshot(h.case_id)).seen_upto
+        )
 
 
 async def test_wait_for_does_not_overwrite_a_hand_over_triage_made_meanwhile(
@@ -495,7 +499,7 @@ async def test_wait_for_does_not_overwrite_a_hand_over_triage_made_meanwhile(
 
         agent, model = agent_for(h, triage_hands_over)
         result = await agent.run(h.case_id, "run-1")
-        assert not result.finished and len(model.calls) == 1
+        assert not result.handled and len(model.calls) == 1
         assert await case_state(h) == ("needs_operator", "suspicious email")
 
 
@@ -530,3 +534,119 @@ async def test_a_call_with_invalid_arguments_is_kept_in_model_calls_with_its_err
         stored = await h.store.model_calls()
         assert [bool(c.error) for c in stored] == [True, False]
         assert stored[0].run_id == "run-1" and stored[0].case_id == h.case_id
+
+
+# --- phase 5d: the gate's order, staff text and the budget, known facts ---------------------------
+
+
+async def started(h: Lab, agent: CaseAgent) -> RunState:
+    state = await agent.start_run(h.case_id, "run-1")
+    assert isinstance(state, RunState)
+    return state
+
+
+async def test_unread_news_refuses_every_tool_before_any_other_rule(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        agent, _ = agent_for(h)
+        state = await started(h, agent)
+        assert (
+            await agent.gate(state, "find_contact") is None
+        )  # lookups need no fresh facts
+        state.queued_news.append("New since your last step: ...")
+        state.toolbox.sent = 3  # over the budget too
+        for tool in ("find_contact", "send_email", "close"):
+            refusal = await agent.gate(state, tool)
+            assert (
+                refusal is not None and refusal.text == STALE and not refusal.terminal
+            )
+
+
+async def test_the_send_budget_is_checked_before_the_case_status(db: DbSchema) -> None:
+    async with lab(db) as h:
+        agent, _ = agent_for(h)
+        state = await started(h, agent)
+        state.toolbox.sent = 3
+        await h.store.pool.execute(
+            "UPDATE cases SET status = 'manual' WHERE id = $1", h.case_id
+        )
+        over = await agent.gate(state, "send_email")
+        assert over is not None and over.terminal and "3 emails" in over.text
+        taken = await agent.gate(state, "wait_for")  # not a send: no budget rule
+        assert taken is not None and taken.text == TAKEN
+
+
+async def test_a_taken_case_is_refused_before_news_and_news_before_pending_triage(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        agent, _ = agent_for(h)
+        state = await started(h, agent)
+        await unseen(h, AISHA, "Hello?")  # waits for triage the whole test
+        await h.inbound(AISHA, "It is worse now.", subject="Re: Door")
+        await h.store.pool.execute(
+            "UPDATE cases SET status = 'manual' WHERE id = $1", h.case_id
+        )
+        taken = await agent.gate(state, "send_email")
+        assert taken is not None and taken.text == TAKEN
+        await h.store.pool.execute(
+            "UPDATE cases SET status = 'open' WHERE id = $1", h.case_id
+        )
+        state = await started(h, agent)
+        await h.inbound(AISHA, "Still there?", subject="Re: Door")
+        stale = await agent.gate(state, "send_email")  # at once, no triage wait
+        assert stale is not None and stale.text == STALE
+        assert state.news_unread and "Still there?" in state.queued_news[0]
+
+
+async def test_staff_text_does_not_use_the_models_send_budget(db: DbSchema) -> None:
+    async with lab(db) as h:
+        await decide(h, "send_text", "Hello Aisha, staff here.", to=AISHA)
+        await h.inbound(AISHA, "Thanks! One more thing.", subject="Re: Door")
+        agent, _ = agent_for(
+            h,
+            tool_message(
+                *[
+                    SendEmail(to=AISHA, text=f"Update {n}.", in_reply_to=h.first.id)
+                    for n in range(1, 4)
+                ],
+                WaitFor(party=AISHA, what="a reply", summary="Told."),
+            ),
+        )
+        await agent.run(h.case_id, "run-1")
+        outbox = (await h.api.list_page(direction="outbound")).messages
+        assert [m.text for m in outbox] == [
+            "Hello Aisha, staff here.",
+            "Update 1.",
+            "Update 2.",
+            "Update 3.",
+        ]
+        assert (await case_state(h))[0] == "waiting"
+
+
+async def test_known_facts_are_in_the_first_prompt_and_the_landlord_needs_no_lookup(
+    db: DbSchema,
+) -> None:
+    async with lab(db) as h:
+        agent, model = agent_for(
+            h,
+            tool_message(
+                SendEmail(
+                    to=PETER,
+                    subject="Front door, Flat 2",
+                    text="The front door will not lock; we are arranging a locksmith.",
+                ),
+                WaitFor(party=PETER, what="a reply", summary="Told Peter."),
+            ),
+        )
+        await agent.run(h.case_id, "run-1")
+        first = prompt_text(model)
+        assert "Known facts" in first
+        assert (
+            "Landlord of the property: Peter Lindqvist <peter@lindqvist.example>"
+            in first
+        )
+        assert "spending limit £200 per request" in first
+        (mail,) = (await h.api.list_page(direction="outbound")).messages
+        assert mail.to[0].email == PETER

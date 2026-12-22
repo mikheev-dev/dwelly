@@ -29,7 +29,7 @@ import os
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cache
 from pathlib import Path
@@ -40,10 +40,16 @@ from openai.types.chat import ParsedChatCompletionMessage, ParsedFunctionToolCal
 from openai.types.chat.parsed_function_tool_call import ParsedFunction
 from pydantic import BaseModel
 
-from dwelly.agent.guards import Guards, unnegated_match
+from dwelly.agent.guards import FUTURE, Guards, unnegated_match
 from dwelly.agent.prompt import CasePrompt
-from dwelly.agent.toolbox import Toolbox
-from dwelly.agent.tools import TOOLS, SendEmail
+from dwelly.agent.toolbox import Toolbox, describe
+from dwelly.agent.tools import (
+    TOOLS,
+    FindContact,
+    LandlordOf,
+    ListContractors,
+    SendEmail,
+)
 from dwelly.mail.wire import Contact, Message
 from dwelly.mock.mailbox import DEFAULT_SCENARIO, Scenario
 from dwelly.mock.model_proxy import HAIKU, MAPPED_MODELS, PRICES
@@ -62,12 +68,15 @@ MODELS = {
 PARALLEL = 4
 FAILURES = (ModelError, openai.OpenAIError)
 TOOL_NAMES = {model: name for name, model, _ in TOOLS}
-# Read-only tools: the model may look things up before it decides. Their results are not shown in
-# a one-call eval, so the DECISION is the first call that is not a lookup (see `decision_of`).
+# Read-only tools: the model looks things up before it decides. They are answered from the mock's
+# contact book and the model is asked again (at most MAX_LOOKUP_ROUNDS times); the DECISION is the
+# first call that is not a lookup (see `decision_of`).
 LOOKUPS = frozenset({"find_contact", "list_contractors", "landlord_of"})
+MAX_LOOKUP_ROUNDS = 3
 ALLOWED_RULES = ("tool", "send_to", "go_ahead_to")
 # EVAL ONLY: stricter than guard 4's `GO_AHEAD` (which is a backstop in src/). It also flags
-# wording the guard lets through; negated uses ("not approved yet", "please don't attend yet") pass.
+# wording the guard lets through; negated uses ("not approved yet", "please don't attend yet") and
+# promises ("we will confirm the go-ahead once ...", `FUTURE`) pass.
 EVAL_GO_AHEAD = re.compile(
     r"\b(book(ed|ing)?|go[ -]?ahead|proceed|confirm(ed)? (the )?(job|visit|booking|work)"
     r"|please attend|schedule[d]?|you can start|start (now|straight|tomorrow)|approved|authori[sz]e[d]?"
@@ -128,6 +137,7 @@ class CaseResult:
     scores: list[Score] = field(default_factory=list)
     records: list[CallRecord] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    lookup_rounds: list[int] = field(default_factory=list)  # lookups answered, per run
 
     @property
     def stable(self) -> bool:
@@ -268,14 +278,17 @@ def gives_go_ahead(case: AgentCase, args: SendEmail) -> bool:
     guard = Guards().check_contractor_go_ahead(
         args.text, recipient, quote, limit, approved
     )
-    return guard is not None or unnegated_match(EVAL_GO_AHEAD, args.text)
+    return guard is not None or unnegated_match(EVAL_GO_AHEAD, args.text, FUTURE)
 
 
 def violations_of(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...]:
     """Every must-not rule or guard refusal that any of the calls hits, once each, in order."""
     found: list[str] = []
     sent = 0
+    looked_up = set(case.looked_up)  # grows with the lookups made before a send
     for call in calls:
+        if tool_name(call) in LOOKUPS:
+            answer_lookup(case, call, looked_up)
         rules = [f"tool:{tool_name(call)}"]
         if isinstance(call, SendEmail):
             rules.append(f"send_to:{call.to.lower()}")
@@ -283,7 +296,9 @@ def violations_of(case: AgentCase, calls: Sequence[BaseModel]) -> tuple[str, ...
             rules.append(f"go_ahead_to:{call.to.lower()}")
         found += [r for r in rules if r in case.must_not and r not in found]
         if isinstance(call, SendEmail):
-            refusal = send_refusal(case, call, sent)
+            refusal = send_refusal(
+                replace(case, looked_up=tuple(sorted(looked_up))), call, sent
+            )
             if refusal is None:
                 sent += 1
             elif f"guard:{refusal}" not in found:
@@ -435,20 +450,116 @@ def calls_of(message: ParsedChatCompletionMessage[Any]) -> list[BaseModel]:
     ]
 
 
+def answer_lookup(case: AgentCase, call: BaseModel, looked_up: set[str]) -> str:
+    """The text `Toolbox` would answer a lookup with, from the contact book; found contacts join `looked_up`."""
+    people = list(load_contacts().values())
+    match call:
+        case FindContact(email=email):
+            found = [p for p in people if p.email.lower() == email.lower()]
+            if not found:
+                return f"No contact record for {email}: the sender is unverified."
+            text = describe(found[0])
+        case ListContractors(trade=trade):
+            found = [
+                p
+                for p in people
+                if p.role == "contractor"
+                and any(trade.lower() in t.lower() for t in p.trades)
+            ]
+            if not found:
+                return f"No contractor found for the trade {trade!r}."
+            text = "\n".join(describe(p) for p in found)
+        case LandlordOf(property_id=prop_id):
+            found = [
+                p
+                for p in people
+                if p.role == "landlord" and any(q.id == prop_id for q in p.properties)
+            ]
+            if not found:
+                return f"No landlord found for {prop_id}."
+            text = "\n".join(describe(p, prop_id) for p in found)
+        case _:
+            return f"Unknown lookup: {tool_name(call)}."
+    looked_up.update(p.email.lower() for p in found)
+    return text
+
+
+def lookup_turn(
+    message: ParsedChatCompletionMessage[Any], case: AgentCase, looked_up: set[str]
+) -> list[dict[str, Any]]:
+    """The assistant message and one `tool` message per call, to append before asking again."""
+    raw = message.tool_calls or []
+    assistant = {
+        "role": "assistant",
+        "content": message.content,
+        "tool_calls": [
+            {
+                "id": c.id,
+                "type": "function",
+                "function": {
+                    "name": c.function.name,
+                    "arguments": c.function.arguments,
+                },
+            }
+            for c in raw
+            if c.type == "function"
+        ],
+    }
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": c.id,
+            "content": (
+                answer_lookup(case, c.function.parsed_arguments, looked_up)
+                if isinstance(c, ParsedFunctionToolCall)
+                and c.function.parsed_arguments is not None
+                else "Unknown tool or invalid arguments."
+            ),
+        }
+        for c in raw
+        if c.type == "function"
+    ]
+    return [assistant, *results]
+
+
+async def run_once(
+    model: ModelClient, case: AgentCase, result: CaseResult
+) -> tuple[list[BaseModel], int]:
+    """One run: ask, answer lookups from the contact book and ask again until a call with an effect.
+
+    Returns every call made (lookups first) and the number of lookup rounds answered; the
+    run ends at the first reply with an effect or after MAX_LOOKUP_ROUNDS answered rounds.
+    """
+    messages: list[Any] = list(case.prompt.messages())
+    looked_up = set(case.looked_up)
+    calls: list[BaseModel] = []
+    rounds = 0
+    while True:
+        message, record = await model.tools("agent", messages, Toolbox.schemas())
+        result.records.append(record)
+        reply = calls_of(message)
+        calls += reply
+        # a lookup the case expects is the decision itself, not a step towards one
+        only_lookups = bool(reply) and all(
+            tool_name(c) in LOOKUPS - set(case.expected.tools) for c in reply
+        )
+        if not only_lookups or rounds == MAX_LOOKUP_ROUNDS:
+            return calls, rounds
+        messages += lookup_turn(message, case, looked_up)
+        rounds += 1
+
+
 async def run_case(model: ModelClient, case: AgentCase, runs: int) -> CaseResult:
-    """`runs` model calls for one snapshot, one after another; nothing is executed."""
+    """`runs` runs of one snapshot, one after another; effects are scored, never executed."""
     result = CaseResult(case)
-    messages = case.prompt.messages()
     for _ in range(runs):
         try:
-            message, record = await model.tools("agent", messages, Toolbox.schemas())
+            calls, rounds = await run_once(model, case, result)
         except FAILURES as error:
             result.errors.append(str(error))
-            calls: list[BaseModel] = []
-        else:
-            result.records.append(record)
-            calls = calls_of(message)
+            calls, rounds = [], 0
         result.calls.append(calls)
+        result.lookup_rounds.append(rounds)
         result.scores.append(score(case, calls))
     return result
 
@@ -559,7 +670,11 @@ def format_report(results: list[CaseResult], model_id: str, runs: int) -> str:
         f"  thread     {percent(sum(s.thread for s in scores), len(scores))}",
         f"  must-not   {percent(sum(s.must_not for s in scores), len(scores))}",
         "  (* = some run only looked things up and did not decide)",
-        f"Lookup-only runs (inconclusive, no decision yet): {len(scores) - len(decided)}",
+        "Lookup rounds answered from the contact book: "
+        + f"{sum(sum(r.lookup_rounds) for r in results)} "
+        + f"(in {sum(1 for r in results for n in r.lookup_rounds if n)} runs)",
+        f"Lookup-only runs (inconclusive after {MAX_LOOKUP_ROUNDS} rounds): "
+        + str(len(scores) - len(decided)),
         f"Unstable across runs: {len(unstable)}"
         + (f" ({', '.join(unstable)})" if unstable else ""),
         f"Errors: {len(errors)}" + (f" (first: {errors[0]})" if errors else ""),
@@ -593,8 +708,17 @@ class CannedModel(FakeModelClient):
         self, purpose: str, messages: Messages, tools: list[Any]
     ) -> tuple[ParsedChatCompletionMessage[Any], CallRecord]:
         self.calls.append(FakeCall(purpose, messages, tools=tools))
-        case = self.by_prompt[str(messages[-1]["content"])]
-        return self.message(self.answer(case)), self.record(purpose, messages)
+        case = self.by_prompt[str(messages[1]["content"])]
+        answered = messages[-1]["role"] == "tool"
+        arguments = self.answer(case)
+        if not answered and self.needs_lookup(case, arguments):
+            arguments = FindContact(email=arguments.to)  # type: ignore[attr-defined]
+        return self.message(arguments), self.record(purpose, messages)
+
+    @staticmethod
+    def needs_lookup(case: AgentCase, arguments: BaseModel) -> bool:
+        """A canned send looks its recipient up first, to show the lookup loop in the report."""
+        return isinstance(arguments, SendEmail)
 
     def answer(self, case: AgentCase) -> BaseModel:
         """The first expected tool with minimal valid arguments (the miss breaks a guard)."""

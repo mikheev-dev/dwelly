@@ -31,6 +31,12 @@ GO_AHEAD = re.compile(
     r"|please (fix|replace|repair|carry out))\b",
     re.IGNORECASE,
 )
+# A promise or condition before a go-ahead word ("we will confirm the go-ahead once ...", "once approved
+# we will book"): in the same clause it makes the wording a plan, not a go-ahead.
+FUTURE = re.compile(
+    r"\b(once|as soon as|until|pending|subject to|we will|we'll|will be|awaiting|waiting for)\b",
+    re.IGNORECASE,
+)
 NEGATION = re.compile(r"\b(not|never|cannot|unable)\b|n't\b", re.IGNORECASE)
 NEGATION_WINDOW = (
     30  # characters before a match, within its sentence, searched for a negation
@@ -47,14 +53,22 @@ PHONE_DIGITS = 10  # phones are compared by their last digits, so +44 and 0 form
 MIN_PHONE_DIGITS = 7  # fewer digits than this is not a phone number worth matching
 
 
-def unnegated_match(pattern: re.Pattern[str], text: str) -> bool:
-    """True if `pattern` matches somewhere without a negation ("not", "cannot", "...n't") before it in its sentence."""
+def unnegated_match(
+    pattern: re.Pattern[str], text: str, promise: re.Pattern[str] | None = None
+) -> bool:
+    """True if `pattern` matches somewhere without a negation ("not", "cannot", "...n't") before it in its sentence.
+
+    With `promise`, a match that has it before it in its clause (up to the last comma) does not count.
+    """
     for match in pattern.finditer(text):
         before = text[max(0, match.start() - NEGATION_WINDOW) : match.start()]
         before = re.split(r"[.!?\n]", before)[-1]
         inside = match.group(0)
-        if not NEGATION.search(before) and not NEGATION.search(inside):
-            return True
+        if NEGATION.search(before) or NEGATION.search(inside):
+            continue
+        if promise and promise.search(re.split(r"[,;]", before)[-1]):
+            continue
+        return True
     return False
 
 
@@ -242,7 +256,7 @@ class Guards:
         """
         if recipient is None or recipient.role != "contractor":
             return None
-        if not unnegated_match(GO_AHEAD, text):
+        if not unnegated_match(GO_AHEAD, text, FUTURE):
             return None
         if limit is None:
             return (

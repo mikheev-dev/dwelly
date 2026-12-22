@@ -67,7 +67,7 @@ async def test_decision_writes_the_contract(
         # a run-event: the dispatcher can claim the case
         claimed = await store.claim_case("run_1")
         assert claimed is not None
-        assert claimed.id == case_id
+        assert claimed == case_id
 
 
 AISHA = "aisha@example.com"
@@ -178,7 +178,7 @@ async def test_return_to_agent_reopens_with_an_instruction(db: DbSchema) -> None
         assert (event.text, event.data) == ("carry on", {"kind": "instruction"})
         claimed = await store.claim_case("run_1")
         assert claimed is not None
-        assert claimed.id == case_id
+        assert claimed == case_id
 
 
 @pytest.mark.db

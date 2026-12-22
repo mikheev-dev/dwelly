@@ -38,19 +38,18 @@ class StubAgent:
 
     async def run(self, case_id: int, run_id: str) -> RunResult:
         assert case_id not in self.active, f"two runs of case {case_id} at once"
-        seen = await self.store.seen_upto_locked(
-            case_id
-        )  # what the run saw when it began
         self.active.add(case_id)
         self.started.append(case_id)
         self.peak = max(self.peak, len(self.active))
         try:
+            # what the run saw when it began
+            seen = (await self.store.load_run_snapshot(case_id)).seen_upto
             if self.hold:
                 await self.gate.wait()
             if self.fail.get(case_id, 0) > 0:
                 self.fail[case_id] -= 1
                 raise RuntimeError("boom")
-            return RunResult(finished=case_id not in self.postpone, seen_upto=seen)
+            return RunResult(handled=case_id not in self.postpone, seen_upto=seen)
         finally:
             self.active.discard(case_id)
 
@@ -292,7 +291,7 @@ async def test_run_survives_a_poll_that_raises(
         case_id = await new_case(store, "a", "urgent")
         agent = StubAgent(store)
         d = dispatcher(store, agent)
-        real = store.write_no_reply
+        real = store.write_due_no_reply_events
         calls = []
 
         async def flaky(now: Any) -> list[int]:
@@ -301,7 +300,7 @@ async def test_run_survives_a_poll_that_raises(
                 raise OSError("database went away")
             return await real(now)
 
-        monkeypatch.setattr(store, "write_no_reply", flaky)
+        monkeypatch.setattr(store, "write_due_no_reply_events", flaky)
         task = asyncio.create_task(d.run())
         for _ in range(100):
             if agent.started:
@@ -326,13 +325,13 @@ async def test_silence_writes_one_no_reply_and_the_case_runs_once_for_it(
         await settle(d)
         assert agent.started == [case_id]
         peter = "peter@lindqvist.example"
-        await store.set_outcome(
+        await store.end_run(
             case_id,
-            "waiting",
-            "s",
-            f"{peter}: approval",
-            "wait",
-            "w",
+            status="waiting",
+            summary="s",
+            waiting_for=f"{peter}: approval",
+            event="wait",
+            text="w",
             waiting_party=peter,
         )
         # Time passes: an email from someone else, dated well after the chase interval.

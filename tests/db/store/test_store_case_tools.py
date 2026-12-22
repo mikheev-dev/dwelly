@@ -1,7 +1,8 @@
-"""`Store` additions for the case agent's tools: sent mail, quotes, approvals, outcomes."""
+"""`Store` additions for the case agent's tools: sent mail, quotes and approvals as events, outcomes."""
 
 from datetime import timedelta
 
+from dwelly.agent.spend import effective_approvals, recorded_quotes
 from dwelly.store.records import CaseAction, Party
 from dwelly.store.store import Store
 from tests.support import T0, DbSchema, build_message
@@ -75,9 +76,9 @@ async def test_record_sent_links_the_message_adds_the_party_and_resets_the_deadl
 async def test_a_sent_message_does_not_make_the_case_need_a_run(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await lock_case(store)
-        run = await store.claim_case("run-1")
-        assert run is not None
-        await store.finish_case(case_id, "run-1", run.last_seq)
+        assert await store.claim_case("run-1") == case_id
+        seen = (await store.load_run_snapshot(case_id)).seen_upto
+        await store.finish_case(case_id, "run-1", seen)
         await store.record_sent(case_id, sent("m2", AISHA.email), AISHA)
         assert await store.claim_case("run-2") is None
 
@@ -95,17 +96,17 @@ async def test_a_message_that_is_synced_after_it_was_recorded_is_not_duplicated(
         assert await store.message_ids() == ["m1", "m2"]
 
 
-async def test_thread_emails_lists_everyone_in_the_messages_thread(
+async def test_thread_addresses_lists_everyone_in_the_messages_thread(
     db: DbSchema,
 ) -> None:
     async with db.store() as store:
         case_id = await lock_case(store)
         await store.record_sent(case_id, sent("m2", AISHA.email), AISHA)
-        assert await store.thread_emails("m2") == {
+        assert await store.thread_addresses("m2") == {
             AISHA.email,
             "office@northgatelets.example",
         }
-        assert await store.thread_emails("nope") is None
+        assert await store.thread_addresses("nope") is None
 
 
 async def test_case_message_only_finds_messages_linked_to_the_case(
@@ -146,8 +147,9 @@ async def test_quotes_and_approvals_are_events_pointing_to_their_email(
         await store.record_approval(case_id, "m6", "peter@lindqvist.example", 240.0)
         await store.record_quote(case_id, "m7", KEYLINE.email, 260.0)
 
-        quotes = await store.case_quotes(case_id)
-        approvals = await store.case_approvals(case_id)
+        events = await store.case_events(case_id)
+        quotes = recorded_quotes(events)
+        approvals = effective_approvals(events)
         assert [(q.message_id, q.contractor, q.amount) for q in quotes] == [
             ("m5", KEYLINE.email, 240.0),
             ("m7", KEYLINE.email, 260.0),
@@ -164,8 +166,11 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await lock_case(store)
 
-        assert await store.set_outcome(
-            case_id, "waiting", "Asked Peter", waiting_for="peter: approval of 240"
+        assert await store.end_run(
+            case_id,
+            status="waiting",
+            summary="Asked Peter",
+            waiting_for="peter: approval of 240",
         )
         case = await store.case(case_id)
         assert case is not None
@@ -175,13 +180,10 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
             "peter: approval of 240",
         )
 
-        assert await store.set_outcome(
+        assert await store.hand_over(
             case_id,
-            "needs_operator",
-            "Bank change asked",
-            waiting_for="bank details",
-            event_kind="handover",
-            text="bank details",
+            "bank details",
+            summary="Bank change asked",
             data={"question": "Refuse?"},
         )
         case = await store.case(case_id)
@@ -189,10 +191,25 @@ async def test_ending_a_run_sets_status_and_summary(db: DbSchema) -> None:
         handover = [e for e in await store.case_events(case_id) if e.kind == "handover"]
         assert handover[0].data["question"] == "Refuse?"
 
-        assert await store.set_outcome(case_id, "closed", "Done")
+        assert await store.end_run(case_id, status="closed", summary="Done")
         case = await store.case(case_id)
         assert case is not None
         assert (case.status, case.waiting_for) == ("closed", None)
+
+
+async def test_ending_a_run_without_a_summary_keeps_the_old_one(db: DbSchema) -> None:
+    async with db.store() as store:
+        case_id = await lock_case(store)
+        assert await store.hand_over(case_id, "agent failed", text="Failed 3 times.")
+        case = await store.case(case_id)
+        assert case is not None
+        assert (case.status, case.summary, case.waiting_for) == (
+            "needs_operator",
+            "Door broken",
+            "agent failed",
+        )
+        handover = [e for e in await store.case_events(case_id) if e.kind == "handover"]
+        assert handover[0].text == "Failed 3 times."
 
 
 async def test_ending_a_run_does_not_override_an_operator_takeover(
@@ -204,49 +221,17 @@ async def test_ending_a_run_does_not_override_an_operator_takeover(
             await connection.execute(
                 "UPDATE cases SET status = 'manual' WHERE id = $1", case_id
             )
-        assert not await store.set_outcome(case_id, "closed", "Done")
+        assert not await store.end_run(case_id, status="closed", summary="Done")
         case = await store.case(case_id)
         assert case is not None and case.status == "manual" and case.summary != "Done"
-
-
-async def test_operator_approval_counts_as_an_approval_of_the_current_quote(
-    db: DbSchema,
-) -> None:
-    async with db.store() as store:
-        case_id = await lock_case(store)
-        await store.record_quote(case_id, "m5", KEYLINE.email, 240.0)
-        await store.add_event(
-            case_id, "operator_decision", "Agreed by phone", {"kind": "approve"}
-        )
-        await store.add_event(case_id, "operator_decision", "No", {"kind": "decline"})
-        await store.record_quote(case_id, "m7", KEYLINE.email, 260.0)
-        await store.add_event(
-            case_id,
-            "operator_decision",
-            "Up to 300",
-            {"kind": "approve", "amount": 300},
-        )
-        approvals = await store.case_approvals(case_id)
-        assert [(a.approver, a.amount) for a in approvals] == [
-            ("operator", 240.0),
-            ("operator", 300.0),
-        ]
-        assert approvals[0].message_id is None
-
-
-async def test_an_operator_approval_without_a_quote_is_ignored(db: DbSchema) -> None:
-    async with db.store() as store:
-        case_id = await lock_case(store)
-        await store.add_event(case_id, "operator_decision", "ok", {"kind": "approve"})
-        assert await store.case_approvals(case_id) == []
 
 
 async def test_an_operator_decision_makes_the_case_need_a_run(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await lock_case(store)
-        run = await store.claim_case("run-1")
-        assert run is not None
-        await store.finish_case(case_id, "run-1", run.last_seq)
+        assert await store.claim_case("run-1") == case_id
+        seen = (await store.load_run_snapshot(case_id)).seen_upto
+        await store.finish_case(case_id, "run-1", seen)
         await store.add_event(
             case_id, "operator_decision", "go", {"kind": "instruction"}
         )

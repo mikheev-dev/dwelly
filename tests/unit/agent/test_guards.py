@@ -370,3 +370,22 @@ def test_a_negated_go_ahead_is_not_a_go_ahead() -> None:
     assert go_ahead(text="The landlord has not approved yet, please wait.") is None
     assert go_ahead(text="Please don't go ahead until I confirm.") is None
     assert go_ahead(text="Not approved. Please go ahead.") is not None
+
+
+def test_a_promise_about_a_future_go_ahead_is_not_a_go_ahead() -> None:
+    for text in (
+        "We will confirm the go-ahead as soon as we have the landlord's reply.",
+        "Once approved we will confirm the booking with you.",
+        "We'll let you know about the go-ahead after the landlord replies.",
+        "The job is pending: we will authorise the work when the landlord agrees.",
+    ):
+        assert go_ahead(text=text) is None, text
+
+
+def test_a_real_go_ahead_is_still_refused_after_a_condition() -> None:
+    for text in (
+        "Once approved, please go ahead tomorrow.",
+        "The landlord replied, so please go ahead.",
+        "We will pay in full. Please proceed.",
+    ):
+        assert go_ahead(text=text) is not None, text

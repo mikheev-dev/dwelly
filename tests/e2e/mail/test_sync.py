@@ -160,7 +160,7 @@ async def test_service_start_releases_claims_left_by_a_dead_process(
 
         async def freed() -> bool:
             claim = await h.store.claim_case("fresh")
-            return claim is not None and claim.id == case_id
+            return claim == case_id
 
         await h.wait_until(freed)
         assert "released 1 claim" in caplog.text

@@ -103,9 +103,10 @@ async def test_claim_finish_then_nothing_left(db: DbSchema) -> None:
         await store.add_event(busy, "email", "new mail")
         await store.add_event(quiet, "note", "does not count")
         claimed = await store.claim_case("run-1")
-        assert claimed is not None and claimed.id == busy
+        assert claimed == busy
         assert await store.claim_case("run-2") is None  # claimed, and quiet needs none
-        assert await store.finish_case(busy, "run-1", claimed.last_seq)
+        seen = (await store.load_run_snapshot(busy)).seen_upto
+        assert await store.finish_case(busy, "run-1", seen)
         assert await store.claim_case("run-3") is None
 
 
@@ -115,10 +116,11 @@ async def test_event_after_the_claim_makes_the_case_needed_again(db: DbSchema) -
         await store.add_event(case_id, "email")
         claimed = await store.claim_case("run-1")
         assert claimed is not None
+        seen = (await store.load_run_snapshot(case_id)).seen_upto  # what the run saw
         await store.add_event(case_id, "decision", "operator said yes")
-        await store.finish_case(case_id, "run-1", claimed.last_seq)
+        await store.finish_case(case_id, "run-1", seen)
         again = await store.claim_case("run-2")
-        assert again is not None and again.id == case_id
+        assert again == case_id
 
 
 async def test_claims_are_ordered_by_urgency_then_deadline(db: DbSchema) -> None:
@@ -135,7 +137,7 @@ async def test_claims_are_ordered_by_urgency_then_deadline(db: DbSchema) -> None
         for n in range(4):
             claimed = await store.claim_case(f"run-{n}")
             assert claimed is not None
-            order.append(claimed.id)
+            order.append(claimed)
         assert order == [emergency, soon, late, routine]
 
 
@@ -153,7 +155,7 @@ async def test_concurrent_claims_return_different_cases(db: DbSchema) -> None:
         for case_id in ids:
             await store.add_event(case_id, "email")
         claims = await asyncio.gather(*(store.claim_case(f"run-{n}") for n in range(5)))
-        got = [c.id for c in claims if c is not None]
+        got = [c for c in claims if c is not None]
         assert sorted(got) == sorted(ids)
 
 
@@ -175,8 +177,11 @@ async def test_release_claim_makes_the_case_claimable_with_handled_upto_unchange
         assert await store.claim_case("run-1")
         assert await store.release_claim(case_id, "run-1")
         again = await store.claim_case("run-2")
-        assert again is not None and again.id == case_id
-        assert again.last_seq == seq  # nothing was marked handled
+        assert again == case_id
+        handled = await store.pool.fetchval(
+            "SELECT handled_upto FROM cases WHERE id = $1", case_id
+        )
+        assert handled == 0 < seq  # nothing was marked handled
 
 
 async def test_finish_and_release_with_a_wrong_run_id_change_nothing(

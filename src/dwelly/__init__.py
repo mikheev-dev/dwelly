@@ -18,11 +18,11 @@ Module map:
   `decider` (`TriageDecision`, `Decider`: the pure rules), `classifier` (`TriageClassifier`: model call, no
   database), `worker` (`Triage`, `TriageTiming`: the worker over the untriaged mail)
 - `agent/`: `tools` (tool argument models, `ToolResult`), `toolbox` (`Toolbox`, the case agent's tools),
-  `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`, `strip_quoted`),
-  `loop` (`CaseAgent`: one run as named steps, diagram in its docstring), `run_state` (`RunState`,
-  `RunResult`), `freshness` (`Freshness`: news and the gate before a send or a terminal tool), `staff`
-  (`StaffActions`: operator `send_text` / `close` done by code), `dispatcher` (`Dispatcher`: slots,
-  claims, failure backoff, emergency acknowledgement, silence)
+  `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`, `KnownFacts`, `strip_quoted`),
+  `loop` (`CaseAgent`, `RunState`, `RunResult`: one run top to bottom, its `gate`; diagram in its docstring),
+  `staff` (`StaffDecisions`: operator `send_text` / `close` done by code), `outbox` (`Outbox`: the one
+  safe send, D20), `spend` (quotes and approvals from events, pure), `acks` (`EmergencyAcks`: the fixed
+  emergency acknowledgement), `dispatcher` (`Dispatcher`: one poll = acks, silence, claims and runs)
 - `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
 - `service`: wires settings, store, API client, sync, triage and the dispatcher; handles shutdown signals

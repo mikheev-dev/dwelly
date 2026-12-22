@@ -2,6 +2,9 @@
 
 import asyncio
 from datetime import timedelta
+from typing import Any
+
+import pytest
 
 from dwelly.model.client import CallRecord
 from dwelly.policy import CHASE_AFTER, Urgency
@@ -45,30 +48,48 @@ async def test_claim_urgent_only_skips_routine_cases(db: DbSchema) -> None:
         assert await store.claim_case("run-1", urgent_only=True) is None
         urgent = await new_case(store, "m2", "urgent")
         claimed = await store.claim_case("run-2", urgent_only=True)
-        assert claimed is not None and claimed.id == urgent
+        assert claimed == urgent
         again = await store.claim_case("run-3")
-        assert again is not None and again.id == routine
+        assert again == routine
 
 
-# --- seen_upto and news -----------------------------------------------------------------------
+# --- run snapshot and news -------------------------------------------------------------------
 
 
-async def test_lock_seen_upto_is_the_newest_run_event_and_waits_for_a_decision(
+async def test_the_run_snapshot_has_the_case_events_mail_and_newest_run_event(
     db: DbSchema,
 ) -> None:
     async with db.store() as store:
         case_id = await new_case(store, "m1")
-        first = await store.seen_upto_locked(case_id)
-        assert first == (await store.claim_case("run-1")).last_seq  # type: ignore[union-attr]
+        await store.insert_messages(
+            [build_message("other", sender="leo@example.com")], "cur"
+        )  # not linked to the case
+        snapshot = await store.load_run_snapshot(case_id)
+        assert (snapshot.case.id, snapshot.case.status) == (case_id, "open")
+        assert [e.kind for e in snapshot.events] == ["email"]
+        assert [m.message.id for m in snapshot.mail] == ["m1"]
+        assert snapshot.seen_upto == snapshot.events[-1].seq
+        with pytest.raises(LookupError):
+            await store.load_run_snapshot(9999)
+
+
+async def test_the_snapshot_seen_upto_is_the_newest_run_event_and_waits_for_a_decision(
+    db: DbSchema,
+) -> None:
+    async with db.store() as store:
+        case_id = await new_case(store, "m1")
+        first = (await store.load_run_snapshot(case_id)).seen_upto
+        assert first > 0
         # A quiet event is not a run-event.
         await store.add_event(case_id, "quote", "q", {})
-        assert await store.seen_upto_locked(case_id) == first
+        later = await store.load_run_snapshot(case_id)
+        assert later.seen_upto == first and later.events[-1].kind == "quote"
         # A decision that holds the row lock is waited for, then seen.
         async with store.pool.acquire() as connection, connection.transaction():
             await connection.fetchval(
                 "SELECT id FROM cases WHERE id = $1 FOR UPDATE", case_id
             )
-            waiting = asyncio.create_task(store.seen_upto_locked(case_id))
+            waiting = asyncio.create_task(store.load_run_snapshot(case_id))
             await asyncio.sleep(0.1)
             assert not waiting.done()
             seq = await connection.fetchval(
@@ -76,33 +97,68 @@ async def test_lock_seen_upto_is_the_newest_run_event_and_waits_for_a_decision(
                 "RETURNING seq",
                 case_id,
             )
-        assert await asyncio.wait_for(waiting, 5) == seq
+        assert (await asyncio.wait_for(waiting, 5)).seen_upto == seq
 
 
-async def test_run_events_after_lists_only_newer_run_events(db: DbSchema) -> None:
+async def test_news_after_lists_only_newer_run_events(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await new_case(store, "m1")
-        start = await store.seen_upto_locked(case_id)
+        start = (await store.load_run_snapshot(case_id)).seen_upto
         await store.add_event(case_id, "quote", "q", {})
         decision = await store.add_event(
             case_id, "operator_decision", "go", {"kind": "instruction"}
         )
-        found = await store.run_events_after(case_id, start)
-        assert [(e.seq, e.kind) for e in found] == [(decision, "operator_decision")]
-        assert await store.run_events_after(case_id, decision) == []
+        news = await store.news_after(case_id, start)
+        assert [(e.seq, e.kind) for e in news.events] == [
+            (decision, "operator_decision")
+        ]
+        assert news.mail == [] and news.case.id == case_id
+        assert (await store.news_after(case_id, decision)).events == []
 
 
-async def test_case_status_and_waiting_mail_from_case_parties(db: DbSchema) -> None:
+async def test_news_after_reads_the_new_emails_with_their_flags_in_one_query(
+    db: DbSchema, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with db.store() as store:
         case_id = await new_case(store, "m1")
-        assert await store.case_status(case_id) == "open"
-        assert await store.case_status(9999) is None
+        start = (await store.load_run_snapshot(case_id)).seen_upto
+        for message_id, suspicious in (("m2", False), ("m3", True)):
+            await store.insert_messages(
+                [build_message(message_id, thread_id="thr_m1")], "cur"
+            )
+            await store.apply_triage(
+                message_id,
+                [CaseAction(case_id=case_id, urgency="urgent", text="more")],
+                suspicious=suspicious,
+                risk_reason="asks for data" if suspicious else "",
+            )
+        mail_reads: list[list[str] | None] = []
+        real = store.fetch_mail
+
+        async def counted(db: Any, case: int, ids: list[str] | None = None) -> Any:
+            mail_reads.append(ids)
+            return await real(db, case, ids)
+
+        monkeypatch.setattr(store, "fetch_mail", counted)
+        news = await store.news_after(case_id, start)
+        assert [e.kind for e in news.events] == ["email", "email"]
+        assert [(m.message.id, m.suspicious) for m in news.mail] == [
+            ("m2", False),
+            ("m3", True),
+        ]
+        assert mail_reads == [["m2", "m3"]]  # one query for all new mail, no N+1
+        assert [p.email for p in news.case.parties] == [AISHA.email]
+
+
+async def test_waiting_mail_from_case_parties_is_counted(db: DbSchema) -> None:
+    async with db.store() as store:
+        await new_case(store, "m1")
         await store.insert_messages(
             [build_message("m2", sender="peter@lindqvist.example")], "cur"
         )
-        assert await store.untriaged_from([AISHA.email]) == 0
-        assert await store.untriaged_from(["PETER@lindqvist.example"]) == 1
-        assert await store.untriaged_from([]) == 0
+        assert await store.count_untriaged_from([AISHA.email]) == 0
+        assert await store.count_untriaged_from(["PETER@lindqvist.example"]) == 1
+        assert await store.count_untriaged_from([]) == 0
 
 
 # --- silence (D21): no_reply -------------------------------------------------------------------
@@ -115,10 +171,18 @@ async def waiting_case(store: Store, party: str = PETER, name: str = "m1") -> in
     case_id = await new_case(store, name, "urgent")
     claimed = await store.claim_case("run-1")
     assert claimed is not None
-    await store.set_outcome(
-        case_id, "waiting", "s", f"{party}: approval", "wait", "w", waiting_party=party
+    await store.end_run(
+        case_id,
+        status="waiting",
+        summary="s",
+        waiting_for=f"{party}: approval",
+        event="wait",
+        text="w",
+        waiting_party=party,
     )
-    await store.finish_case(case_id, "run-1", claimed.last_seq)
+    await store.finish_case(
+        case_id, "run-1", (await store.load_run_snapshot(case_id)).seen_upto
+    )
     return case_id
 
 
@@ -127,15 +191,23 @@ async def test_no_reply_is_written_once_per_chase_interval(db: DbSchema) -> None
         case_id = await waiting_case(store)
         chase = timedelta(hours=CHASE_AFTER[Urgency.URGENT])
         assert await store.claim_case("run-2") is None
-        assert await store.write_no_reply(T0 + chase - timedelta(minutes=1)) == []
-        assert await store.write_no_reply(T0 + chase) == [case_id]
-        assert await store.write_no_reply(T0 + chase) == []  # once per interval
+        assert (
+            await store.write_due_no_reply_events(T0 + chase - timedelta(minutes=1))
+            == []
+        )
+        assert await store.write_due_no_reply_events(T0 + chase) == [case_id]
+        assert (
+            await store.write_due_no_reply_events(T0 + chase) == []
+        )  # once per interval
         (event,) = [e for e in await store.case_events(case_id) if e.kind == "no_reply"]
         assert PETER in event.text and event.data["party"] == PETER
         assert await store.claim_case("run-3") is not None  # a run-event: claimable
         await store.release_claim(case_id, "run-3")
-        assert await store.write_no_reply(T0 + chase * 2 - timedelta(minutes=1)) == []
-        assert await store.write_no_reply(T0 + chase * 2) == [
+        assert (
+            await store.write_due_no_reply_events(T0 + chase * 2 - timedelta(minutes=1))
+            == []
+        )
+        assert await store.write_due_no_reply_events(T0 + chase * 2) == [
             case_id
         ]  # the next interval
         kinds = [e.kind for e in await store.case_events(case_id)]
@@ -146,20 +218,23 @@ async def test_a_new_wait_for_starts_a_new_clock(db: DbSchema) -> None:
     async with db.store() as store:
         case_id = await waiting_case(store)
         chase = timedelta(hours=CHASE_AFTER[Urgency.URGENT])
-        assert await store.write_no_reply(T0 + chase) == [case_id]
+        assert await store.write_due_no_reply_events(T0 + chase) == [case_id]
         # The agent chased and waits again, later: the clock restarts from the newest mail.
         await store.insert_messages([build_message("late", date=T0 + chase)], "c2")
-        await store.set_outcome(
+        await store.end_run(
             case_id,
-            "waiting",
-            "s",
-            f"{PETER}: approval",
-            "wait",
-            "w",
+            status="waiting",
+            summary="s",
+            waiting_for=f"{PETER}: approval",
+            event="wait",
+            text="w",
             waiting_party=PETER,
         )
-        assert await store.write_no_reply(T0 + chase * 2 - timedelta(minutes=1)) == []
-        assert await store.write_no_reply(T0 + chase * 2) == [case_id]
+        assert (
+            await store.write_due_no_reply_events(T0 + chase * 2 - timedelta(minutes=1))
+            == []
+        )
+        assert await store.write_due_no_reply_events(T0 + chase * 2) == [case_id]
 
 
 async def test_no_reply_is_not_written_when_the_awaited_party_answered(
@@ -179,7 +254,7 @@ async def test_no_reply_is_not_written_when_the_awaited_party_answered(
                 )
             ],
         )
-        assert await store.write_no_reply(T0 + timedelta(days=2)) == []
+        assert await store.write_due_no_reply_events(T0 + timedelta(days=2)) == []
 
 
 async def test_no_reply_ignores_cases_a_person_or_a_run_has(db: DbSchema) -> None:
@@ -196,7 +271,7 @@ async def test_no_reply_ignores_cases_a_person_or_a_run_has(db: DbSchema) -> Non
         await store.pool.execute(
             "UPDATE cases SET claimed_by = 'x' WHERE id = $1", busy
         )
-        assert await store.write_no_reply(T0 + timedelta(days=2)) == [plain]
+        assert await store.write_due_no_reply_events(T0 + timedelta(days=2)) == [plain]
 
 
 # --- run failures live in the database --------------------------------------------------------
@@ -217,7 +292,9 @@ async def test_failures_are_counted_delay_the_claim_and_reset_on_success(
         again = await store.claim_case("run-3")
         assert again is not None
         assert await store.count_run_failure(case_id) == 2
-        await store.finish_case(case_id, "run-3", again.last_seq)
+        await store.finish_case(
+            case_id, "run-3", (await store.load_run_snapshot(case_id)).seen_upto
+        )
         assert (
             await store.count_run_failure(case_id) == 1
         )  # finished: counting restarted

@@ -1,11 +1,10 @@
 """The case agent's tools: `Toolbox`, bound to one case and one run.
 
-The model chooses the steps; the tools enforce the agency's hard rules in code (`guards`) and
-every refusal comes back to the model as text. The tool loop (`CaseAgent`, `agent/loop.py`)
-uses `Toolbox.schemas()` for the model call and `Toolbox.dispatch()` for each tool call. The
-schemas need no instance, so the next-action eval can show them to a model without executing.
-Sending is safe against a crash (D20): `send_started` is written before the POST, `sent` or
-`send_failed` after, and `Store.reconcile_sends` settles what a crash left open.
+The model chooses the steps; the tools enforce the agency's content rules in code (`guards`) and
+every refusal comes back to the model as text. The tool loop (`CaseAgent`, `agent/loop.py`) uses
+`Toolbox.schemas()` for the model call and `Toolbox.dispatch()` for each tool call, after its own
+`gate` (news, case taken, triage pending, send budget). The schemas need no instance, so the
+next-action eval can show them to a model without executing. Emails go out through `Outbox` (D20).
 """
 
 import logging
@@ -14,10 +13,12 @@ from typing import Any
 
 from openai import pydantic_function_tool
 from openai.types.chat import ParsedFunctionToolCall
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from dwelly.agent.guards import Guards, format_amount
-from dwelly.agent.prompt import strip_quoted
+from dwelly.agent.outbox import Outbox
+from dwelly.agent.prompt import contact_line, strip_quoted
+from dwelly.agent.spend import quote_and_approval_for, recorded_quotes
 from dwelly.agent.tools import (
     TOOLS,
     Close,
@@ -33,25 +34,25 @@ from dwelly.agent.tools import (
 )
 from dwelly.core.log import log_context
 from dwelly.mail.api import ApiError, MailboxApi
-from dwelly.mail.wire import Contact, SendMessage, parse_time
+from dwelly.mail.wire import Contact, parse_time
 from dwelly.store.records import Party
 from dwelly.store.store import Store
 
 logger = logging.getLogger(__name__)
 
 
+SEND_UNKNOWN = (
+    "Refused: send outcome unknown: the previous send in this run may or may not have gone out, so nothing "
+    "more is sent now. Use wait_for or hand_over."
+)
+
+
 class Toolbox:
     """The tools of one case agent run, with their guards.
 
-    Built per run: it keeps the number of emails sent and the contacts looked up in this run.
-    `dispatch` runs a model's tool call; `run` runs one parsed argument model.
+    Built per run: it keeps the number of emails the model sent and the contacts looked up in this
+    run. `dispatch` runs a model's tool call; `run_parsed` runs one parsed argument model.
     """
-
-    # tools with an outside effect (D11): the loop checks for news before running them
-    EFFECT_TOOLS = frozenset({"send_email"})
-    # tools that end the run; they change the case's status, so they are gated like a send
-    TERMINAL_TOOLS = frozenset({"wait_for", "hand_over", "close"})
-    GATED_TOOLS = EFFECT_TOOLS | TERMINAL_TOOLS
 
     def __init__(
         self,
@@ -66,10 +67,10 @@ class Toolbox:
         self.store = store
         self.api = api
         self.guards = guards or Guards()
-        self.sent = 0
-        self.send_unknown = (
-            False  # a POST failed ambiguously: nothing more is sent in this run
-        )
+        self.outbox = Outbox(store, api)
+        self.sent = 0  # emails the model sent in this run (its budget); staff text does not count
+        # a POST failed ambiguously: nothing more is sent in this run
+        self.send_unknown = False
         self.looked_up: set[str] = set()
         self.contact_cache: dict[str, Contact | None] = {}
         self.book: list[Contact] | None = None
@@ -93,10 +94,11 @@ class Toolbox:
             for name, model, description in TOOLS
         ]
 
-    @property
-    def sends_exhausted(self) -> bool:
-        """True once this run may send no more: budget used, or a send's outcome is unknown (the loop ends the run)."""
-        return self.send_unknown or self.guards.check_send_budget(self.sent) is not None
+    def budget_refusal(self) -> str | None:
+        """Why the model may send no more in this run (budget used, or a send's outcome is unknown), or None."""
+        if self.send_unknown:
+            return SEND_UNKNOWN
+        return self.guards.check_send_budget(self.sent)
 
     async def dispatch(self, call: ParsedFunctionToolCall) -> ToolResult:
         """Run a tool call from the model; bad names or arguments come back as a failed result."""
@@ -108,9 +110,9 @@ class Toolbox:
             return ToolResult(
                 f"Unknown tool or invalid arguments: {call.function.name}.", ok=False
             )
-        return await self.run(arguments)
+        return await self.run_parsed(arguments)
 
-    async def run(self, arguments: BaseModel) -> ToolResult:
+    async def run_parsed(self, arguments: BaseModel) -> ToolResult:
         """Run one tool from its parsed arguments; a mailbox API failure is a failed result."""
         handler = self.handlers[type(arguments)]
         with log_context(case_id=str(self.case_id), run_id=self.run_id):
@@ -137,7 +139,7 @@ class Toolbox:
             self.contact_cache[key] = found[0] if found else None
         return self.contact_cache[key]
 
-    async def directory(self) -> list[Contact]:
+    async def all_contacts(self) -> list[Contact]:
         """Every known contact, fetched once per run."""
         if self.book is None:
             people: list[Contact] = []
@@ -146,11 +148,11 @@ class Toolbox:
             self.book = people
         return self.book
 
-    async def property_limit(self, property_id: str | None) -> float | None:
+    async def approval_limit_of(self, property_id: str | None) -> float | None:
         """The spending limit agreed for a property, None when unknown."""
         if property_id is None:
             return None
-        for person in await self.directory():
+        for person in await self.all_contacts():
             for prop in person.properties:
                 if prop.id == property_id:
                     return prop.approval_limit.amount
@@ -191,100 +193,46 @@ class Toolbox:
     # --- send_email -----------------------------------------------------------------------------
 
     async def send_email(self, args: SendEmail) -> ToolResult:
-        """Check the guards, then `deliver` the model's email."""
-        refusal = await self.send_refusal(args)
+        """Check the guards, then send through `Outbox`; a send that may have gone out counts."""
+        refusal = await self.check_send(args)
         if refusal is not None:
             return self.refuse("send_email", refusal)
-        return await self.deliver(args.to, args.text, args.in_reply_to, args.subject)
-
-    async def deliver(
-        self,
-        to: str,
-        text: str,
-        in_reply_to: str | None = None,
-        subject: str | None = None,
-        extra: dict[str, Any] | None = None,
-    ) -> ToolResult:
-        """Write `send_started`, POST, then `sent` (D20) and link the message. No guards here.
-
-        `send_email` calls it after the guards. The system calls it directly for text no model
-        wrote (staff text, the emergency acknowledgement); `extra` records why in `send_started`.
-        It still counts against the run's send budget.
-        """
-        try:
-            request = SendMessage(
-                to=[to], text=text, subject=subject, in_reply_to=in_reply_to
-            )
-        except ValidationError:
-            return self.refuse(
-                "send_email",
-                f"Refused: {to!r} is not a valid email address, or the text is empty or too long.",
-            )
-        thread_id = await self.store.thread_of(in_reply_to) if in_reply_to else None
-        contact = await self.contact_for(to)
-        send_seq = await self.store.begin_send(
+        contact = await self.contact_for(args.to)
+        to = Party(args.to, contact.role, contact.name) if contact else Party(args.to)
+        result = await self.outbox.send(
             self.case_id,
             to,
-            thread_id,
-            subject,
-            text,
-            role=contact.role if contact else None,
-            name=contact.name if contact else None,
-            extra=extra,
+            args.text,
+            in_reply_to=args.in_reply_to,
+            subject=args.subject,
         )
-        try:
-            message = await self.api.send(request)
-        except ApiError as error:
-            return await self.send_error(send_seq, error)
+        if result.outcome == "rejected":
+            return ToolResult(result.text, ok=False)  # nothing went out: not counted
         self.sent += 1
-        party = Party(
-            to,
-            contact.role if contact else None,
-            contact.name if contact else None,
-        )
-        await self.store.record_sent(self.case_id, message, party, send_seq)
-        logger.info("toolbox: sent %s to %s in %s", message.id, to, message.thread_id)
-        return ToolResult(
-            f"Sent message {message.id} to {to} in thread {message.thread_id}."
-        )
+        self.send_unknown = result.outcome == "unknown"
+        return ToolResult(result.text, ok=result.sent)
 
-    async def send_error(self, send_seq: int, error: ApiError) -> ToolResult:
-        """A failed POST: a 4xx means nothing was sent; anything else is left for `reconcile_sends`."""
-        logger.warning("toolbox: send_email failed: %s", error)
-        if error.status is not None and 400 <= error.status < 500:
-            await self.store.fail_send(self.case_id, send_seq, str(error))
-            return ToolResult(f"The email was not sent: {error}.", ok=False)
-        self.send_unknown = True
-        self.sent += 1  # it may have gone out, so it counts against the budget
-        return ToolResult(
-            f"The email may or may not have been sent: {error}. Do not send it again; "
-            "the next run will find out. Use wait_for or hand_over.",
-            ok=False,
-        )
-
-    async def send_refusal(self, args: SendEmail) -> str | None:
-        """The first guard that says no to this send, or None."""
+    async def check_send(self, args: SendEmail) -> str | None:
+        """The first rule that says no to this email, or None: budget, recipient, thread, content, spend."""
         guards = self.guards
+        refusal = self.budget_refusal()
+        if refusal:
+            return refusal
         case = await self.store.case(self.case_id)
         assert case is not None, f"case {self.case_id} vanished"
         parties = [p.email for p in case.parties]
-        if self.send_unknown:
-            return (
-                "Refused: send outcome unknown: the previous send in this run may or may not have gone out, so nothing "
-                "more is sent now. Use wait_for or hand_over."
-            )
-        refusal = guards.check_send_budget(self.sent) or guards.check_recipient(
-            args.to, parties, self.looked_up
-        )
+        refusal = guards.check_recipient(args.to, parties, self.looked_up)
         if refusal:
             return refusal
         if args.in_reply_to is None and not args.subject:
             return "Refused: a new thread needs a subject (or reply with in_reply_to)."
         thread = None
         if args.in_reply_to is not None:
-            thread = await self.store.thread_emails(args.in_reply_to)
+            thread = await self.store.thread_addresses(args.in_reply_to)
         recipient = await self.contact_for(args.to)
-        quote_amount, approved = await self.spend_of(args.to)
+        quote_amount, approved = quote_and_approval_for(
+            await self.store.case_events(self.case_id), args.to
+        )
         shown = (
             f"{args.subject or ''}\n{args.text}"  # the subject is checked like the text
         )
@@ -294,7 +242,7 @@ class Toolbox:
             or guards.check_private_data(
                 shown,
                 recipient,
-                await self.directory(),
+                await self.all_contacts(),
                 parties,
                 case.property_id,
                 self.looked_up,
@@ -303,27 +251,10 @@ class Toolbox:
                 args.text,
                 recipient,
                 quote_amount,
-                await self.property_limit(case.property_id),
+                await self.approval_limit_of(case.property_id),
                 approved,
             )
         )
-
-    async def spend_of(self, contractor: str) -> tuple[float | None, float | None]:
-        """The contractor's latest recorded quote and the largest approval recorded after it."""
-        quotes = [
-            q
-            for q in await self.store.case_quotes(self.case_id)
-            if q.contractor.lower() == contractor.lower()
-        ]
-        if not quotes:
-            return None, None
-        latest = quotes[-1]
-        later = [
-            a.amount
-            for a in await self.store.case_approvals(self.case_id)
-            if a.seq > latest.seq
-        ]
-        return latest.amount, max(later, default=None)
 
     # --- quotes and approvals -------------------------------------------------------------------
 
@@ -366,7 +297,7 @@ class Toolbox:
             )
         case = await self.store.case(self.case_id)
         assert case is not None, f"case {self.case_id} vanished"
-        quotes = await self.store.case_quotes(self.case_id)
+        quotes = recorded_quotes(await self.store.case_events(self.case_id))
         quote_mail = (
             await self.store.case_message(self.case_id, quotes[-1].message_id)
             if quotes
@@ -374,7 +305,7 @@ class Toolbox:
         )
         sender = await self.contact_for(message.from_.email)
         # An approval must cover the latest quote of ANY contractor (stricter than guard 4, which
-        # looks at the quote of the contractor being written to): see `spend_of`.
+        # looks at the quote of the contractor being written to): see `quote_and_approval_for`.
         refusal = self.guards.check_approval(
             sender,
             message.direction == "inbound",
@@ -398,36 +329,37 @@ class Toolbox:
 
     async def wait_for(self, args: WaitFor) -> ToolResult:
         waiting = f"{args.party}: {args.what}"
-        done = await self.store.set_outcome(
+        done = await self.store.end_run(
             self.case_id,
-            "waiting",
-            args.summary,
-            waiting,
-            "wait",
-            waiting,
+            status="waiting",
+            summary=args.summary,
+            waiting_for=waiting,
+            event="wait",
+            text=waiting,
             waiting_party=args.party,
         )
-        return self.ended(done, f"Waiting for {waiting}.")
+        return self.terminal_result(done, f"Waiting for {waiting}.")
 
     async def hand_over(self, args: HandOver) -> ToolResult:
-        done = await self.store.set_outcome(
+        done = await self.store.hand_over(
             self.case_id,
-            "needs_operator",
-            args.summary,
             args.reason,
-            "handover",
-            args.reason,
-            {"question": args.question},
+            summary=args.summary,
+            data={"question": args.question},
         )
-        return self.ended(done, "Handed over to the operator.")
+        return self.terminal_result(done, "Handed over to the operator.")
 
     async def close(self, args: Close) -> ToolResult:
-        done = await self.store.set_outcome(
-            self.case_id, "closed", args.summary, None, "close", args.summary
+        done = await self.store.end_run(
+            self.case_id,
+            status="closed",
+            summary=args.summary,
+            event="close",
+            text=args.summary,
         )
-        return self.ended(done, "Case closed.")
+        return self.terminal_result(done, "Case closed.")
 
-    def ended(self, done: bool, text: str) -> ToolResult:
+    def terminal_result(self, done: bool, text: str) -> ToolResult:
         """The result of a terminal tool; the run ends either way."""
         if done:
             return ToolResult(text, terminal=True)
@@ -442,10 +374,8 @@ class Toolbox:
 
 
 def describe(contact: Contact, property_id: str | None = None) -> str:
-    """One contact as text for the model (no phone number: the model never needs to quote it)."""
-    line = f"{contact.name} <{contact.email}>, {contact.role}"
-    if contact.trades:
-        line += f", trades: {', '.join(contact.trades)}"
+    """One contact as text for a lookup result: `contact_line` plus its properties and limits."""
+    line = contact_line(contact)
     for prop in contact.properties:
         if property_id is None or prop.id == property_id:
             limit = format_amount(prop.approval_limit.amount)

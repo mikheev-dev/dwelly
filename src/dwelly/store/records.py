@@ -9,17 +9,6 @@ from dwelly.model.client import CallRecord
 
 
 @dataclass(frozen=True)
-class CaseRun:
-    """A claimed case; `last_seq` is the newest run-event it had at the claim."""
-
-    id: int
-    title: str
-    urgency: str
-    deadline: datetime | None
-    last_seq: int
-
-
-@dataclass(frozen=True)
 class Party:
     """A person involved in a case; `role` and `name` are None for an unknown sender."""
 
@@ -62,6 +51,30 @@ class CaseMail:
     message: Message
     suspicious: bool
     risk_reason: str | None
+
+
+@dataclass(frozen=True)
+class RunSnapshot:
+    """What a case agent run starts from, read in one transaction under the case row lock.
+
+    `seen_upto` is the newest run-event among `events` (0 when none): an operator decision that
+    commits under the same lock is either in `events` or gets a higher `seq`, so it is never
+    marked handled unseen.
+    """
+
+    case: CaseView
+    events: list[StoredEvent]  # every event of the case, oldest first
+    mail: list[CaseMail]  # every linked message, oldest first
+    seen_upto: int
+
+
+@dataclass(frozen=True)
+class CaseNews:
+    """What a run has not seen yet: the case as it is now, the newer run-events and their emails."""
+
+    case: CaseView
+    events: list[StoredEvent]  # run-events after the run's `seen_upto`, oldest first
+    mail: list[CaseMail]  # the emails those `email` events point to
 
 
 @dataclass(frozen=True)

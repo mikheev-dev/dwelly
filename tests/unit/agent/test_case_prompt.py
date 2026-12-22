@@ -1,8 +1,10 @@
 """Prompt rendering for the case agent: pure, from case data to chat messages."""
 
+from dataclasses import replace
 from datetime import timedelta
 
-from dwelly.agent.prompt import CasePrompt, strip_quoted
+from dwelly.agent.prompt import CasePrompt, KnownFacts, strip_quoted
+from dwelly.mail.wire import ApprovalLimit, Contact, Property
 from dwelly.policy import agent_rules_text
 from dwelly.store.records import CaseMail, CaseView, Party, StoredEvent
 from tests.support import T0, build_message
@@ -234,3 +236,86 @@ def test_news_shows_new_emails_and_staff_instructions_outside_the_tags() -> None
     assert "Staff instructions" in text and "Tell her tomorrow" in text
     assert "deadline_passed: No answer from keyline" in text
     assert text.index("Staff instructions") > text.index("</email>")
+
+
+# --- known facts (phase 5d) -----------------------------------------------------------------------
+
+
+def contact(
+    email: str, name: str, role: str, *properties: str, **extra: object
+) -> Contact:
+    return Contact(
+        email=email,
+        name=name,
+        role=role,  # type: ignore[arg-type]
+        phone="07700 900155",
+        properties=[
+            Property(
+                id=prop,
+                address="Flat 2, 31 Orchard Lane, Bristol",
+                approval_limit=ApprovalLimit(amount=200, currency="GBP"),
+            )
+            for prop in properties
+        ],
+        trades=list(extra.get("trades", [])),  # type: ignore[call-overload]
+    )
+
+
+BOOK = [
+    contact("aisha.rahman@example.com", "Aisha Rahman", "tenant", "prop_31_orchard_2"),
+    contact(
+        "peter@lindqvist.example", "Peter Lindqvist", "landlord", "prop_31_orchard_2"
+    ),
+    contact("ingrid@example.com", "Ingrid Solberg", "landlord", "prop_8_quay_5"),
+    contact(
+        "jobs@keyline.example", "Keyline Locksmiths", "contractor", trades=["locks"]
+    ),
+]
+
+
+def test_known_facts_pick_the_property_its_landlord_and_the_parties_records() -> None:
+    case = replace(
+        CASE,
+        parties=[*CASE.parties, Party("jobs@keyline.example"), Party("who@x.example")],
+    )
+    facts = KnownFacts.from_contacts(case, BOOK)
+    assert facts.property is not None and facts.property.approval_limit.amount == 200
+    assert facts.landlord is not None and facts.landlord.name == "Peter Lindqvist"
+    assert [c.email for c in facts.contacts] == [
+        "aisha.rahman@example.com",
+        "jobs@keyline.example",
+    ]
+    assert facts.verified_emails() == {
+        "aisha.rahman@example.com",
+        "jobs@keyline.example",
+        "peter@lindqvist.example",
+    }
+
+
+def test_the_known_facts_block_is_shown_after_the_header_without_phones() -> None:
+    facts = KnownFacts.from_contacts(CASE, BOOK)
+    user = CasePrompt(CASE, [mail("m1", 0)], [], facts).messages()[1]["content"]
+    block = (
+        "Known facts (from the agency's contact book, verified; no lookup needed):\n"
+        "- Property prop_31_orchard_2: Flat 2, 31 Orchard Lane, Bristol; spending limit £200 per request\n"
+        "- Landlord of the property: Peter Lindqvist <peter@lindqvist.example>, landlord\n"
+        "- In the contact book: Aisha Rahman <aisha.rahman@example.com>, tenant"
+    )
+    assert block in user
+    assert (
+        user.index("People in this case")
+        < user.index("Known facts")
+        < user.index("Emails")
+    )
+    assert "07700" not in user
+
+
+def test_no_known_facts_block_when_the_book_knows_nothing_or_none_is_given() -> None:
+    nothing = KnownFacts.from_contacts(
+        replace(CASE, property_id=None, parties=[]), BOOK
+    )
+    assert nothing.text() == ""
+    assert (
+        "Known facts" not in CasePrompt(CASE, [], [], nothing).messages()[1]["content"]
+    )
+    assert "Known facts" not in CasePrompt(CASE, [], []).messages()[1]["content"]

@@ -134,7 +134,7 @@ async def test_a_linked_email_makes_the_case_claimable_an_auto_reply_note_does_n
         assert [e.kind for e in await store.case_events(quiet)] == ["note"]
         await store.apply_triage("m1", [new_case()])
         claimed = await store.claim_case("run-1")
-        assert claimed is not None and claimed.id != quiet
+        assert claimed is not None and claimed != quiet
 
 
 async def test_a_note_is_not_a_case_message(db: DbSchema) -> None:
