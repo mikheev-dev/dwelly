@@ -7,12 +7,12 @@ import asyncio
 import logging
 import signal
 
-from dwelly.api import MailboxApi
-from dwelly.config import Settings
-from dwelly.model_client import ModelClient
-from dwelly.store import Store
-from dwelly.sync import MailboxSync, SyncTiming
-from dwelly.triage import Triage, TriageTiming
+from dwelly.core.config import Settings
+from dwelly.mail.api import MailboxApi
+from dwelly.mail.sync import MailboxSync, SyncTiming
+from dwelly.model.client import ModelClient
+from dwelly.store.store import Store
+from dwelly.triage.worker import Triage, TriageTiming
 
 logger = logging.getLogger(__name__)
 

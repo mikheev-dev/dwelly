@@ -14,16 +14,17 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from dwelly.api import MailboxApi
-from dwelly.config import MockSettings, Settings
-from dwelly.fakes import FakeModelClient
+from dwelly.core.config import MockSettings, Settings
+from dwelly.mail.api import MailboxApi
+from dwelly.mail.sync import SyncTiming
+from dwelly.mail.wire import Message
 from dwelly.mock import build_app
 from dwelly.mock.server import CONTROL_PREFIX, error_response
+from dwelly.model.fakes import FakeModelClient
 from dwelly.service import Service
-from dwelly.store import CaseView, Store
-from dwelly.sync import SyncTiming
-from dwelly.triage import TriageTiming
-from dwelly.wire import Message
+from dwelly.store.records import CaseView
+from dwelly.store.store import Store
+from dwelly.triage.worker import TriageTiming
 from tests.support import DbSchema, RuleModel
 
 logger = logging.getLogger(__name__)

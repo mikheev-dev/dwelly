@@ -20,7 +20,8 @@ from dwelly.cabinet.view import (
     UsageRow,
     call_cost,
 )
-from dwelly.store import Party, init_connection
+from dwelly.store.records import Party
+from dwelly.store.store import init_connection
 
 logger = logging.getLogger(__name__)
 

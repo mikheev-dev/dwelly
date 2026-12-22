@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from dwelly.wire import (
+from dwelly.mail.wire import (
     Address,
     Contact,
     Message,

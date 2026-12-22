@@ -24,7 +24,7 @@ from dwelly.cabinet.view import (
     state_label,
     waiting_text,
 )
-from dwelly.config import CabinetSettings, ConfigError
+from dwelly.core.config import CabinetSettings, ConfigError
 
 logger = logging.getLogger("dwelly.cabinet")
 

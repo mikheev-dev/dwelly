@@ -21,20 +21,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dwelly.fakes import FakeCall, FakeModelClient
+from dwelly.mail.wire import Address, Contact, Message, MessageHeaders
 from dwelly.mock.mailbox import DEFAULT_SCENARIO, Scenario
 from dwelly.mock.model_proxy import HAIKU, MAPPED_MODELS, PRICES
-from dwelly.model_client import CallRecord, Messages, ModelClient
+from dwelly.model.client import CallRecord, Messages, ModelClient
+from dwelly.model.fakes import FakeCall, FakeModelClient
 from dwelly.policy import Confidence, Topic, Urgency
-from dwelly.store import CaseView, Party
-from dwelly.triage import (
-    CLASSIFY_FAILURES,
-    Issue,
-    TriageClassifier,
-    TriageDecision,
-    TriageOutput,
-)
-from dwelly.wire import Address, Contact, Message, MessageHeaders
+from dwelly.store.records import CaseView, Party
+from dwelly.triage.classifier import CLASSIFY_FAILURES, TriageClassifier
+from dwelly.triage.decider import TriageDecision
+from dwelly.triage.models import Issue, TriageOutput
 
 logger = logging.getLogger("eval_triage")
 

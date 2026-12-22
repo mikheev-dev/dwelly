@@ -17,7 +17,7 @@ from dwelly.policy import (
     rules_text,
     spend_needs_approval,
 )
-from dwelly.store import URGENCIES
+from dwelly.store.store import URGENCIES
 
 T0 = datetime(2026, 4, 13, 9, 2, tzinfo=UTC)
 A = "aisha@example.com"

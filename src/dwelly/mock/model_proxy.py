@@ -17,8 +17,8 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-from dwelly.config import MockSettings
-from dwelly.log import log_context
+from dwelly.core.config import MockSettings
+from dwelly.core.log import log_context
 
 logger = logging.getLogger(__name__)
 

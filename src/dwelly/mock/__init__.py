@@ -8,8 +8,8 @@ import logging
 
 from aiohttp import web
 
-from dwelly.config import MockSettings
-from dwelly.log import setup_logging
+from dwelly.core.config import MockSettings
+from dwelly.core.log import setup_logging
 from dwelly.mock.mailbox import MockMailbox, SimClock, load_scenario
 from dwelly.mock.server import create_app
 

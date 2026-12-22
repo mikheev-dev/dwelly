@@ -15,11 +15,9 @@ import aiohttp
 from aiohttp import web
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from dwelly.config import MockSettings
-from dwelly.log import log_context
-from dwelly.mock.mailbox import MailboxError, MockMailbox, SimClock
-from dwelly.mock.model_proxy import ModelProxy
-from dwelly.wire import (
+from dwelly.core.config import MockSettings
+from dwelly.core.log import log_context
+from dwelly.mail.wire import (
     Address,
     ContactList,
     Direction,
@@ -31,6 +29,8 @@ from dwelly.wire import (
     format_time,
     parse_time,
 )
+from dwelly.mock.mailbox import MailboxError, MockMailbox, SimClock
+from dwelly.mock.model_proxy import ModelProxy
 
 logger = logging.getLogger(__name__)
 

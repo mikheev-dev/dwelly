@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import pytest
 from aiohttp import web
 
-from dwelly.config import MockSettings
+from dwelly.core.config import MockSettings
 from dwelly.mock.mailbox import MockMailbox, SimClock, load_scenario
 from dwelly.mock.server import create_app
 

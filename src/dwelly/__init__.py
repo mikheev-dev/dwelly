@@ -2,23 +2,23 @@
 
 Flow: `sync` polls the mailbox and writes new mail to Postgres (`store`); `triage` links each
 inbound email to a case (or opens one) and hands emergencies to the operator; a later phase adds
-a dispatcher that runs one case agent per case that needs work (its tools exist: `agent.Toolbox`).
+a dispatcher that runs one case agent per case that needs work (its tools exist: `agent.toolbox.Toolbox`).
 The mock server (`dwelly.mock`) is a separate entry point that stands in for the API.
 
 Module map:
-- `config`: settings from environment variables (`Settings`, `MockSettings`)
-- `log`: logging setup and per-call context ids
-- `wire`: pydantic models of the mailbox API objects, time helpers
-- `api`: `MailboxApi`, the only HTTP client for the mailbox
-- `model_client`: `ModelClient`, the only caller of the language model; `fakes`: its test double
+- `core/`: `config` (settings from environment variables), `log` (logging setup, per-call context ids),
+  `untrusted` (helpers that fence off outside text in prompts)
+- `mail/`: `wire` (pydantic models of the mailbox API objects, time helpers), `api` (`MailboxApi`, the only
+  HTTP client for the mailbox), `sync` (`MailboxSync`, the polling loop that stores new mail)
+- `model/`: `client` (`ModelClient`, the only caller of the language model), `fakes` (its test double)
 - `policy`: the agency's rules (urgency, reply hours, hand-over topics, spend limit), pure
-- `store`, `schema.sql`: Postgres storage (`Store`) and its tables
-- `sync`: `MailboxSync`, the polling loop that stores new mail
-- `triage`: `TriagePrompt`, `TriageDecision` (pure rules), `TriageClassifier` (model call, no
-  database) and `Triage` (the worker over the untriaged mail)
-- `guards`: `Guards`, the hard rules the case agent's tools enforce (pure checks returning a refusal text)
-- `case_prompt`: `CasePrompt`, `strip_quoted`: the case agent's prompt from case data (pure)
-- `agent`: `Toolbox`, the case agent's tools with their schemas (the tool loop comes with phase 5b)
+- `store/`: `records` (row dataclasses), `store` (`Store`, Postgres access), `schema.sql` (its tables)
+- `triage/`: `models` (`Issue`, `TriageOutput`), `prompt` (`TriagePrompt`, hints, impersonation check),
+  `decider` (`TriageDecision`, `Decider`: the pure rules), `classifier` (`TriageClassifier`: model call, no
+  database), `worker` (`Triage`, `TriageTiming`: the worker over the untriaged mail)
+- `agent/`: `tools` (tool argument models, `ToolResult`), `toolbox` (`Toolbox`, the case agent's tools; the tool
+  loop comes with phase 5b), `guards` (`Guards`, the hard rules the tools enforce), `prompt` (`CasePrompt`,
+  `strip_quoted`)
 - `cabinet/`: the operator cabinet, a separate Streamlit service that talks only to Postgres
   (`view` pure helpers, `queries` `CabinetQueries` reads and decision writes, `app` the page script)
 - `service`: wires settings, store, API client, sync and triage; handles shutdown signals
@@ -29,8 +29,8 @@ Module map:
 import asyncio
 import logging
 
-from dwelly.config import Settings
-from dwelly.log import setup_logging
+from dwelly.core.config import Settings
+from dwelly.core.log import setup_logging
 from dwelly.service import serve
 
 logger = logging.getLogger(__name__)

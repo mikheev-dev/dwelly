@@ -16,12 +16,12 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
-from dwelly.fakes import FakeCall, FakeModelClient
-from dwelly.model_client import CallRecord, Messages
+from dwelly.mail.wire import Address, Message, MessageHeaders, format_time
+from dwelly.model.client import CallRecord, Messages
+from dwelly.model.fakes import FakeCall, FakeModelClient
 from dwelly.policy import Confidence, Topic, Urgency
-from dwelly.store import Store
-from dwelly.triage import Issue, TriageOutput
-from dwelly.wire import Address, Message, MessageHeaders, format_time
+from dwelly.store.store import Store
+from dwelly.triage.models import Issue, TriageOutput
 
 DEFAULT_URL = "postgresql://dwelly:dwelly@127.0.0.1:5432/dwelly"
 NOT_RUNNING = "Postgres is not running: docker compose up -d db"

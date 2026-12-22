@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from dwelly.mock.model_proxy import HAIKU, MAPPED_MODELS, cost_usd
-from dwelly.store import URGENCIES
+from dwelly.store.store import URGENCIES
 
 EVENT_LABELS = {
     "handover": "Agent stopped",
