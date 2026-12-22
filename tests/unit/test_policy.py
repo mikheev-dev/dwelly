@@ -150,3 +150,24 @@ def test_rules_text_says_a_party_writing_on_the_same_subject_continues_the_case(
     text = rules_text().lower()
     assert "party of an open case" in text
     assert "continues that case" in text
+
+
+# --- phase 5a: send budget, approval cover, the case agent's rules text ---------------------
+
+
+def test_the_send_budget_per_run_is_three() -> None:
+    assert policy.MAX_SENDS_PER_RUN == 3
+
+
+def test_an_approval_covers_a_quote_up_to_and_including_its_amount() -> None:
+    assert policy.approval_covers(approved=240, quote=240)
+    assert policy.approval_covers(approved=300, quote=240)
+    assert not policy.approval_covers(approved=239.99, quote=240)
+
+
+def test_agent_rules_text_adds_the_tool_rules_to_the_agency_rules() -> None:
+    text = policy.agent_rules_text()
+    assert rules_text() in text
+    assert str(policy.MAX_SENDS_PER_RUN) in text
+    assert "hand_over" in text
+    assert "bank" in text

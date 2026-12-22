@@ -2,7 +2,7 @@
 
 Flow: `sync` polls the mailbox and writes new mail to Postgres (`store`); `triage` links each
 inbound email to a case (or opens one) and hands emergencies to the operator; a later phase adds
-a dispatcher that runs one case agent per case that needs work.
+a dispatcher that runs one case agent per case that needs work (its tools exist: `agent.Toolbox`).
 The mock server (`dwelly.mock`) is a separate entry point that stands in for the API.
 
 Module map:
@@ -16,6 +16,9 @@ Module map:
 - `sync`: `MailboxSync`, the polling loop that stores new mail
 - `triage`: `TriagePrompt`, `TriageDecision` (pure rules), `TriageClassifier` (model call, no
   database) and `Triage` (the worker over the untriaged mail)
+- `guards`: `Guards`, the hard rules the case agent's tools enforce (pure checks returning a refusal text)
+- `case_prompt`: `CasePrompt`, `strip_quoted`: the case agent's prompt from case data (pure)
+- `agent`: `Toolbox`, the case agent's tools with their schemas (the tool loop comes with phase 5b)
 - `service`: wires settings, store, API client, sync and triage; handles shutdown signals
 - `evals/`, `scripts/eval_triage.py` (outside the package): labelled emails and the script that scores triage per model
 - `mock/`: local mock of the mailbox API and the model proxy (`mailbox`, `server`, `model_proxy`)

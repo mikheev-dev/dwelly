@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime
 
 import asyncpg
 import pytest
@@ -108,10 +109,12 @@ async def test_database_errors_are_backed_off_not_fatal(
         real = store.insert_messages
         failures = [OSError("connection reset"), asyncpg.PostgresError("deadlock")]
 
-        async def flaky(page: list[Message], cursor: str) -> list[str]:
+        async def flaky(
+            page: list[Message], cursor: str, polled_at: datetime | None = None
+        ) -> list[str]:
             if failures:
                 raise failures.pop(0)
-            return await real(page, cursor)
+            return await real(page, cursor, polled_at)
 
         monkeypatch.setattr(store, "insert_messages", flaky)
         sent = await h.inject("while the database hiccups")

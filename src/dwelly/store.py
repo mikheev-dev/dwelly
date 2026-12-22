@@ -5,10 +5,11 @@ Methods are short transactions. Rows come back as small dataclasses or wire mode
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from importlib import resources
 from typing import Any, Literal, Self
 
@@ -21,8 +22,11 @@ from dwelly.wire import Message, parse_time
 logger = logging.getLogger(__name__)
 
 CURSOR_KEY = "cursor"
+POLLED_KEY = (
+    "polled_at"  # real time the last stored poll started, for `reconcile_sends`
+)
 # Events of these kinds make a case need a run (linked email, operator decision).
-RUN_EVENT_KINDS = ["email", "decision"]
+RUN_EVENT_KINDS = ["email", "decision", "operator_decision"]
 # Case urgency, most urgent first: the claim order. Defined by `policy.Urgency`; `schema.sql`
 # has the same list in a CHECK, and a test keeps them equal.
 URGENCIES = tuple(urgency.value for urgency in Urgency)
@@ -79,6 +83,62 @@ class StoredEvent:
     kind: str
     text: str
     data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class CaseMail:
+    """A message of a case with what triage said about it (D19), for the case agent's prompt."""
+
+    message: Message
+    suspicious: bool
+    risk_reason: str | None
+
+
+@dataclass(frozen=True)
+class StoredQuote:
+    """A contractor's price the agent recorded (a `quote` event), pointing to the email it is from."""
+
+    seq: int
+    message_id: str
+    contractor: str
+    amount: float
+
+
+@dataclass(frozen=True)
+class StoredApproval:
+    """A landlord's approval the agent recorded (an `approval` event), pointing to its email."""
+
+    seq: int
+    message_id: (
+        str | None
+    )  # None for an operator's approval (an `operator_decision` event)
+    approver: str
+    amount: float
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """What `Store.reconcile_sends` did with the unfinished sends of a case (D20); lists of `send_started` seqs.
+
+    `sent`: found as an outbound copy, now linked. `failed`: no copy and sync has passed, recorded
+    as `send_failed`. `not_ready`: no copy yet and sync may be behind, ask again later.
+    `unknown`: the check cannot decide (several matching copies): a person must look.
+    """
+
+    sent: list[int] = field(default_factory=list)
+    failed: list[int] = field(default_factory=list)
+    not_ready: list[int] = field(default_factory=list)
+    unknown: list[int] = field(default_factory=list)
+
+    @property
+    def ready(self) -> bool:
+        """True when every unfinished send is resolved, so a run may start."""
+        return not self.not_ready and not self.unknown
+
+
+def text_hash(text: str) -> str:
+    """Fingerprint of an email text; `send_started` keeps it instead of the text."""
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -223,11 +283,15 @@ class Store:
 
     # --- mail ------------------------------------------------------------------------------
 
-    async def insert_messages(self, page: list[Message], cursor: str) -> list[str]:
+    async def insert_messages(
+        self, page: list[Message], cursor: str, polled_at: datetime | None = None
+    ) -> list[str]:
         """Store the messages once each and the cursor, in one transaction.
 
         Already stored ids are skipped, so re-reading a page is harmless. Returns the ids of the
         newly stored inbound messages, in page order (outbound ones are stored but not returned).
+        `polled_at` is when the poll that read the page started (real time); it is saved with the
+        cursor so `reconcile_sends` knows how far sync has seen.
         """
         # Postgres rejects NUL in text and jsonb: such a message would fail on every poll.
         bodies = [m.model_dump(by_alias=True, mode="json") for m in page]
@@ -258,7 +322,21 @@ class Store:
                 CURSOR_KEY,
                 cursor,
             )
+            if polled_at is not None:
+                await connection.execute(
+                    "INSERT INTO kv (key, value) VALUES ($1, $2) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    POLLED_KEY,
+                    polled_at.isoformat(),
+                )
         return new_inbound
+
+    async def polled_at(self) -> datetime | None:
+        """When the newest stored poll started (real time); None before the first."""
+        value = await self.pool.fetchval(
+            "SELECT value FROM kv WHERE key = $1", POLLED_KEY
+        )
+        return None if value is None else parse_time(value)
 
     async def cursor(self) -> str | None:
         """The saved mail cursor; None before the first poll or after `reset_cursor`."""
@@ -389,6 +467,326 @@ class Store:
             "UPDATE cases SET claimed_by = NULL WHERE claimed_by IS NOT NULL"
         )
         return int(result.rsplit(" ", 1)[1])
+
+    # --- the case agent's tools ----------------------------------------------------------------
+
+    async def case_mail(self, case_id: int) -> list[CaseMail]:
+        """Every message linked to the case, all threads, oldest first, with triage's flag."""
+        rows = await self.pool.fetch(
+            "SELECT m.body, m.suspicious, m.risk_reason FROM case_messages cm "
+            "JOIN messages m ON m.id = cm.message_id WHERE cm.case_id = $1 "
+            "ORDER BY m.date, m.id",
+            case_id,
+        )
+        return [
+            CaseMail(
+                Message.model_validate(row["body"]),
+                row["suspicious"],
+                row["risk_reason"],
+            )
+            for row in rows
+        ]
+
+    async def case_message(self, case_id: int, message_id: str) -> Message | None:
+        """The message if it is linked to the case, else None."""
+        body = await self.pool.fetchval(
+            "SELECT m.body FROM case_messages cm JOIN messages m ON m.id = cm.message_id "
+            "WHERE cm.case_id = $1 AND cm.message_id = $2",
+            case_id,
+            message_id,
+        )
+        return None if body is None else Message.model_validate(body)
+
+    async def thread_emails(self, message_id: str) -> set[str] | None:
+        """Every address that wrote or received mail in the thread of this message; None if unknown."""
+        rows = await self.pool.fetch(
+            "SELECT body FROM messages WHERE thread_id = "
+            "(SELECT thread_id FROM messages WHERE id = $1)",
+            message_id,
+        )
+        if not rows:
+            return None
+        emails: set[str] = set()
+        for row in rows:
+            body = row["body"]
+            addresses = [body["from"], *body["to"], *body["cc"]]
+            emails.update(address["email"].lower() for address in addresses)
+        return emails
+
+    async def record_sent(
+        self,
+        case_id: int,
+        message: Message,
+        party: Party,
+        send_seq: int | None = None,
+    ) -> None:
+        """Store a message the agent just sent, link it to the case and add its recipient as a party.
+
+        One transaction. A `sent` event is added (not a run-event) and the deadline is
+        recomputed: the reply answers that person's waiting email (D15). Repeating it changes
+        nothing, and `MailboxSync` later skips the stored message. `send_seq` is the `send_started`
+        event this finishes (D20).
+        """
+        body = strip_nul(message.model_dump(by_alias=True, mode="json"))
+        async with self.pool.acquire() as connection, connection.transaction():
+            await connection.execute(
+                "INSERT INTO messages (id, thread_id, direction, date, body) "
+                "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+                body["id"],
+                body["thread_id"],
+                body["direction"],
+                parse_time(body["date"]),
+                body,
+            )
+            linked = await connection.fetchval(
+                "INSERT INTO case_messages (case_id, message_id) VALUES ($1, $2) "
+                "ON CONFLICT DO NOTHING RETURNING message_id",
+                case_id,
+                message.id,
+            )
+            await connection.execute(
+                "INSERT INTO case_parties (case_id, email, role, name) VALUES ($1, $2, $3, $4) "
+                "ON CONFLICT DO NOTHING",
+                case_id,
+                party.email,
+                party.role,
+                party.name,
+            )
+            if linked is not None:
+                await connection.execute(
+                    "INSERT INTO events (case_id, kind, text, data, sim_time) "
+                    "VALUES ($1, 'sent', $2, $3, $4)",
+                    case_id,
+                    f"Sent to {party.email}: {message.subject}",
+                    {"message_id": message.id, "to": party.email, "send_seq": send_seq},
+                    parse_time(message.date),
+                )
+            await self.write_deadline(connection, case_id)
+
+    async def thread_of(self, message_id: str) -> str | None:
+        """The thread id of a stored message, None if unknown."""
+        return await self.pool.fetchval(
+            "SELECT thread_id FROM messages WHERE id = $1", message_id
+        )
+
+    async def begin_send(
+        self,
+        case_id: int,
+        to: str,
+        thread_id: str | None,
+        subject: str | None,
+        text: str,
+        role: str | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Write `send_started` BEFORE the POST (D20); returns its seq. Keeps a hash of the text.
+
+        `role` and `name` of the recipient are kept so a reconciled send adds a complete party.
+        """
+        sim_time = await self.sim_now()
+        return await self.add_event(
+            case_id,
+            "send_started",
+            f"Sending to {to}: {subject or '(reply)'}",
+            {
+                "to": to,
+                "role": role,
+                "name": name,
+                "thread_id": thread_id,
+                "text_hash": text_hash(text),
+                "sim_time": sim_time.isoformat() if sim_time else None,
+            },
+            sim_time,
+        )
+
+    async def fail_send(self, case_id: int, send_seq: int, error: str) -> None:
+        """The POST was rejected: the email was not sent (`send_failed`)."""
+        await self.add_event(
+            case_id,
+            "send_failed",
+            f"Sending failed: {error}",
+            {"send_seq": send_seq, "error": error},
+        )
+
+    async def reconcile_sends(self, case_id: int) -> Reconciliation:
+        """Resolve the case's `send_started` events that have no `sent` / `send_failed` (D20).
+
+        An outbound message in `messages` with the same recipient, thread and text, dated after
+        the start and not yet used by another send, is that send: it is linked and marked `sent`.
+        With no copy: the first call stamps the time of the check; once a poll that started after
+        it is stored (`polled_at`) the send is marked `send_failed`, before that it is `not_ready`.
+        Several matching copies are `unknown`. Called at the start of every run.
+        """
+        events = await self.case_events(case_id)
+        finished = {
+            e.data.get("send_seq") for e in events if e.kind in ("sent", "send_failed")
+        }
+        used = {e.data["message_id"] for e in events if e.kind == "sent"}
+        pending = [
+            e for e in events if e.kind == "send_started" and e.seq not in finished
+        ]
+        result = Reconciliation()
+        for event in pending:
+            copies = [m for m in await self.copies_of(event) if m.id not in used]
+            if len(copies) > 1:
+                result.unknown.append(event.seq)
+            elif copies:
+                await self.record_sent(
+                    case_id,
+                    copies[0],
+                    Party(
+                        event.data["to"], event.data.get("role"), event.data.get("name")
+                    ),
+                    send_seq=event.seq,
+                )
+                used.add(copies[0].id)
+                result.sent.append(event.seq)
+            else:
+                await self.resolve_missing(case_id, event, result)
+        return result
+
+    async def copies_of(self, event: StoredEvent) -> list[Message]:
+        """Stored outbound messages that look like the send `event` started."""
+        since = event.data.get("sim_time")
+        rows = await self.pool.fetch(
+            "SELECT body FROM messages WHERE direction = 'outbound' "
+            "AND ($1::timestamptz IS NULL OR date >= $1) "
+            "AND NOT EXISTS (SELECT 1 FROM case_messages cm WHERE cm.message_id = messages.id) "
+            "ORDER BY date, id",
+            parse_time(since) if since else None,
+        )
+        found = []
+        for row in rows:
+            message = Message.model_validate(row["body"])
+            recipients = {a.email.lower() for a in [*message.to, *message.cc]}
+            same_thread = (
+                event.data["thread_id"] is None
+                or message.thread_id == event.data["thread_id"]
+            )
+            if (
+                event.data["to"].lower() in recipients
+                and same_thread
+                and text_hash(message.text) == event.data["text_hash"]
+            ):
+                found.append(message)
+        return found
+
+    async def resolve_missing(
+        self, case_id: int, event: StoredEvent, result: Reconciliation
+    ) -> None:
+        """No copy of a started send: fail it once sync has passed the check, else wait."""
+        checked = event.data.get("checked_at")
+        if checked is None:
+            await self.pool.execute(
+                "UPDATE events SET data = data || $2 WHERE seq = $1",
+                event.seq,
+                {"checked_at": datetime.now(UTC).isoformat()},
+            )
+            result.not_ready.append(event.seq)
+            return
+        polled = await self.polled_at()
+        if polled is not None and polled > parse_time(checked):
+            await self.fail_send(
+                case_id, event.seq, "no outbound copy found after sync"
+            )
+            result.failed.append(event.seq)
+        else:
+            result.not_ready.append(event.seq)
+
+    async def record_quote(
+        self, case_id: int, message_id: str, contractor: str, amount: float
+    ) -> int:
+        """Record a contractor's quote as an event that points to its email; returns the `seq`."""
+        return await self.add_event(
+            case_id,
+            "quote",
+            f"Quote of {amount:g} from {contractor}",
+            {"message_id": message_id, "contractor": contractor, "amount": amount},
+        )
+
+    async def record_approval(
+        self, case_id: int, message_id: str, approver: str, amount: float
+    ) -> int:
+        """Record the landlord's approval as an event that points to its email; returns the `seq`."""
+        return await self.add_event(
+            case_id,
+            "approval",
+            f"Approval of {amount:g} from {approver}",
+            {"message_id": message_id, "approver": approver, "amount": amount},
+        )
+
+    async def case_quotes(self, case_id: int) -> list[StoredQuote]:
+        """The case's recorded quotes, oldest first."""
+        events = [e for e in await self.case_events(case_id) if e.kind == "quote"]
+        return [
+            StoredQuote(
+                e.seq, e.data["message_id"], e.data["contractor"], e.data["amount"]
+            )
+            for e in events
+        ]
+
+    async def case_approvals(self, case_id: int) -> list[StoredApproval]:
+        """The case's approvals, oldest first: the agent's `approval` events and the operator's.
+
+        An `operator_decision` with `data.kind == "approve"` approves `data.amount`, or the quote
+        recorded most recently before it; with no quote and no amount it approves nothing.
+        """
+        found: list[StoredApproval] = []
+        latest_quote: float | None = None
+        for e in await self.case_events(case_id):
+            if e.kind == "quote":
+                latest_quote = e.data["amount"]
+            elif e.kind == "approval":
+                found.append(
+                    StoredApproval(
+                        e.seq,
+                        e.data["message_id"],
+                        e.data["approver"],
+                        e.data["amount"],
+                    )
+                )
+            elif e.kind == "operator_decision" and e.data.get("kind") == "approve":
+                amount = e.data.get("amount", latest_quote)
+                if amount is not None:
+                    found.append(StoredApproval(e.seq, None, "operator", float(amount)))
+        return found
+
+    async def end_run(
+        self,
+        case_id: int,
+        status: str,
+        summary: str,
+        waiting_for: str | None = None,
+        event_kind: str | None = None,
+        text: str = "",
+        data: dict[str, Any] | None = None,
+    ) -> bool:
+        """The agent's terminal step: set the case status, `summary` and `waiting_for`.
+
+        Adds an event of `event_kind` when given (never a run-event kind). Returns False and
+        changes nothing when the operator has taken the case (`manual`).
+        """
+        async with self.pool.acquire() as connection, connection.transaction():
+            updated = await connection.fetchval(
+                "UPDATE cases SET status = $2, summary = $3, waiting_for = $4, "
+                "updated_at = now() WHERE id = $1 AND status <> 'manual' RETURNING id",
+                case_id,
+                status,
+                summary,
+                waiting_for,
+            )
+            if updated is None:
+                return False
+            if event_kind is not None:
+                await connection.execute(
+                    "INSERT INTO events (case_id, kind, text, data, sim_time) "
+                    "VALUES ($1, $2, $3, $4, (SELECT max(date) FROM messages))",
+                    case_id,
+                    event_kind,
+                    text,
+                    data or {},
+                )
+        return True
 
     # --- triage ---------------------------------------------------------------------------------
 

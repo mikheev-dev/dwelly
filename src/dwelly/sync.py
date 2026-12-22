@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import asyncpg
@@ -82,8 +83,9 @@ class MailboxSync:
         Raises `ApiError` or a database error; `run()` handles both.
         """
         self.cursor_used = await self.store.cursor()
+        started = datetime.now(UTC)
         messages, cursor = await self.api.list_messages(self.cursor_used)
-        new_ids = await self.store.insert_messages(messages, cursor)
+        new_ids = await self.store.insert_messages(messages, cursor, started)
         for message_id in new_ids:
             with log_context(message_id=message_id):
                 logger.info("sync stored new inbound message")
